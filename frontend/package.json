@@ -5,7 +5,9 @@
   "dependencies": {
     "@expo/metro-runtime": "~57.0.16",
     "@expo/vector-icons": "^15.0.2",
+    "@tanstack/react-query": "^5.108.4",
     "expo": "~57.0.28",
+    "expo-build-properties": "~57.0.24",
     "expo-constants": "~57.0.22",
     "expo-image-picker": "~57.0.20",
     "expo-linking": "~57.0.13",

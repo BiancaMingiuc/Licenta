@@ -3,3 +3,19 @@
 __pycache__/
 *.py[cod]
 .venv/
+# The `.venv/` line above does NOT cover this one: the pattern matches a
+# directory called exactly `.venv`, not every name starting with it.
+.venv-ai/
+
+# Spike: downloadable weights and face photographs.
+#
+# The models are ~38 MB of binary weights that `spike/download_models.py`
+# fetches on demand, so committing them would bloat the history for no gain.
+#
+# The photographs are the serious one. Facial images are biometric personal
+# data: they are never committed, never pushed, and exist only on this
+# machine for the duration of the experiment. This rule is the same guarantee
+# the application makes when it discards a photo after computing an
+# embedding, and it is what the GDPR chapter of the thesis describes.
+/spike/models/
+/spike/faces/

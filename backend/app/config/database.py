@@ -312,6 +312,39 @@ MIGRATIONS: tuple[tuple[int, str, tuple[str, ...]], ...] = (
             """,
         ),
     ),
+    (
+        5,
+        "Snapshot retention deadline on logs (decision D5)",
+        (
+            # D5 allows the photo of an IDENTIFIED person to be kept, but only
+            # for a short, fixed period. The deadline is stored per row rather
+            # than recomputed from `timestamp` and the current policy, because
+            # the retention period is part of what the data subject is told at
+            # collection: a photo captured under a 24-hour promise must still
+            # go after 24 hours even if the policy is later relaxed.
+            #
+            # NULL carries two meanings, told apart by `snapshot_path`:
+            #   - snapshot_path IS NULL  -> no photo exists, nothing to expire
+            #   - snapshot_path NOT NULL -> a photo with no automatic expiry,
+            #     i.e. an unidentified person, removed only by a manual purge
+            #
+            # A plain ALTER TABLE is enough here: adding a nullable column
+            # needs no table rebuild, and every existing row correctly gets
+            # NULL since none of them has a photo yet.
+            "ALTER TABLE logs ADD COLUMN snapshot_expires_at TEXT",
+            # The sweeper asks exactly one question -- "which photos are past
+            # their deadline" -- and would otherwise scan the whole journal on
+            # every pass. The partial index keeps it proportional to the number
+            # of stored photos rather than to the number of events, which
+            # matters on a hub that records continuously for months.
+            """
+            CREATE INDEX idx_logs_snapshot_expiry
+                ON logs(snapshot_expires_at)
+             WHERE snapshot_path IS NOT NULL
+               AND snapshot_expires_at IS NOT NULL
+            """,
+        ),
+    ),
 )
 
 # The version the current code expects. Computed automatically from

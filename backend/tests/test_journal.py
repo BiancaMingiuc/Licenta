@@ -5,9 +5,10 @@ impossible to notice by clicking around: **the filters and the total must
 describe the same set**. A listing that filters the rows but counts the whole
 journal looks correct on the first page and lies about how many pages exist.
 
-The second property is the RBAC boundary on a single event. An APP_USER sees
-only their own events in the listing; if the detail route forgot that rule,
-the restriction would be one guessed id away from being pointless.
+The second property is the RBAC boundary on a single event. Since decision D6
+reading is hub-wide for every account that can sign in, so what has to hold is
+narrower and more important: the boundary that REMAINS is the tenant one, and
+it is asserted on the role whose scope was widened.
 """
 
 from uuid import uuid4
@@ -254,22 +255,53 @@ class JournalEntryAccessTests(AuthenticatedApiTestCase):
         response = await self.client.get(f"/api/logs/{event_id}", headers=self.app_user_auth)
         self.assertEqual(response.status_code, 200, response.text)
 
-    async def test_app_user_cannot_read_someone_elses_event(self):
-        """404, not 403.
+    async def test_app_user_reads_someone_elses_event(self):
+        """Decision D6, 30 November 2026. This test was INVERTED.
 
-        A 403 would confirm the id exists, which is itself information: an
-        APP_USER could enumerate ids and learn how many events the hub holds
-        without ever being allowed to read one.
+        It previously asserted 404 for an event naming someone else, on the
+        reasoning that an APP_USER should see only their own activity. That
+        reasoning had a consequence nobody intended: an unidentified person's
+        event names NOBODY, so it matched no APP_USER and was invisible to
+        every non-admin account. The application could not answer the one
+        question it exists to answer -- "was anyone here?" -- for the exact
+        case that matters most.
+
+        The rule is now that reading is hub-wide for any account that can sign
+        in, and the roles differ in what they can CHANGE. Narrowing it again
+        is one edit in `journal_scope`.
         """
         event_id = await self.create_event_for(self.admin["id"])
         response = await self.client.get(f"/api/logs/{event_id}", headers=self.app_user_auth)
-        self.assertEqual(response.status_code, 404, response.text)
+        self.assertEqual(response.status_code, 200, response.text)
 
-    async def test_app_user_listing_and_total_are_both_restricted(self):
-        """The restriction must reach the count as well as the rows.
+    async def test_app_user_reads_an_unidentified_persons_event(self):
+        """The case that motivated D6, pinned on its own.
 
-        A total covering the whole hub would leak the hub's activity volume to
-        a user allowed to see only their own events.
+        An INTRUDER row carries no `user_id`. Under the old rule it could
+        therefore never match a non-admin caller, so the alert existed in the
+        database and was unreachable from the app for everyone except an
+        administrator.
+        """
+        response = await self.client.post(
+            "/api/logs/",
+            json={"camera_id": DEFAULT_CAMERA_ID, "status": "INTRUDER"},
+            headers=self.admin_auth,
+        )
+        self.assertEqual(response.status_code, 201, response.text)
+        event_id = response.json()["id"]
+
+        response = await self.client.get(f"/api/logs/{event_id}", headers=self.app_user_auth)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["status"], "INTRUDER")
+
+    async def test_the_listing_and_total_cover_the_whole_hub(self):
+        """The count must match the rows, whatever the scope is.
+
+        Kept from the version that pinned the narrow rule, with the
+        expectation moved: what mattered then and still matters is that
+        `total` describes the same set as `items`. A total covering a
+        different set than the rows is how a screen claims "1 event" while
+        paging through three, or the reverse.
         """
         await self.create_event_for(self.app_user["id"])
         await self.create_event_for(self.admin["id"])
@@ -279,15 +311,20 @@ class JournalEntryAccessTests(AuthenticatedApiTestCase):
         self.assertEqual(as_admin["total"], 3)
 
         as_user = (await self.client.get("/api/logs/", headers=self.app_user_auth)).json()
-        self.assertEqual(as_user["total"], 1)
-        self.assertEqual(len(as_user["items"]), 1)
-        self.assertEqual(as_user["items"][0]["user_id"], self.app_user["id"])
+        self.assertEqual(as_user["total"], 3)
+        self.assertEqual(len(as_user["items"]), 3)
 
     async def test_event_of_another_hub_is_not_found(self):
-        """Tenant isolation on the detail route.
+        """Tenant isolation on the detail route, for BOTH roles.
 
-        The id is valid and the row exists; it simply belongs to another
-        hub, and nothing about it may be readable from this one.
+        The id is valid and the row exists; it simply belongs to another hub,
+        and nothing about it may be readable from this one.
+
+        Both roles are checked since decision D6. The two restrictions are
+        independent -- `hub_id` comes from the token on every call, while the
+        person scope is a parameter -- and D6 removed one of them. The danger
+        of removing a restriction is removing more than intended, so the one
+        that stayed is asserted on the role whose scope was widened.
         """
         foreign_id = str(uuid4())
         with get_connection() as connection:
@@ -302,8 +339,12 @@ class JournalEntryAccessTests(AuthenticatedApiTestCase):
                 (foreign_id, OTHER_HUB_ID, DEFAULT_CAMERA_ID),
             )
 
-        response = await self.client.get(f"/api/logs/{foreign_id}", headers=self.admin_auth)
-        self.assertEqual(response.status_code, 404, response.text)
+        for label, headers in (
+            ("admin", self.admin_auth),
+            ("app_user", self.app_user_auth),
+        ):
+            response = await self.client.get(f"/api/logs/{foreign_id}", headers=headers)
+            self.assertEqual(response.status_code, 404, f"{label}: {response.text}")
 
     async def test_unknown_id_is_not_found(self):
         response = await self.client.get(
@@ -311,3 +352,99 @@ class JournalEntryAccessTests(AuthenticatedApiTestCase):
             headers=self.admin_auth,
         )
         self.assertEqual(response.status_code, 404, response.text)
+
+
+
+class SnapshotPathIsNeverExposedTests(AuthenticatedApiTestCase):
+    """No route may answer with a raw repository row.
+
+    `test_snapshot_path_is_never_exposed_by_the_logs_api` in `test_detection`
+    already covered the listing. These cover the three routes that returned
+    the row directly, and the reason they are worth testing is that the leak
+    was INVISIBLE: today `snapshot_path` is always NULL, because `LogCreate`
+    has no such field, so the routes looked clean. From phase 3, when the
+    camera loop starts saving real photographs, the same code would begin
+    disclosing a path on the hub's disk while the listing deliberately does
+    not.
+
+    A guarantee that holds only while a column happens to be empty is not a
+    guarantee, so these tests assert the FIELD IS ABSENT rather than that its
+    value is null.
+    """
+
+    async def test_the_simulation_route_does_not_return_the_raw_row(self):
+        response = await self.client.post(
+            "/api/simulation/detection",
+            json={"expected": False, "camera_id": DEFAULT_CAMERA_ID},
+            headers=self.admin_auth,
+        )
+        self.assertEqual(response.status_code, 201, response.text)
+        event = response.json()["event"]
+        self.assertNotIn("snapshot_path", event)
+        # `has_snapshot` replaces it: the client learns whether a photo exists
+        # without learning where it is.
+        self.assertIn("has_snapshot", event)
+        self.assertFalse(event["has_snapshot"])
+
+    async def test_the_manual_create_route_does_not_return_the_raw_row(self):
+        response = await self.client.post(
+            "/api/logs/",
+            json={
+                "camera_id": DEFAULT_CAMERA_ID,
+                "status": "INTRUDER",
+                "user_id": None,
+            },
+            headers=self.admin_auth,
+        )
+        self.assertEqual(response.status_code, 201, response.text)
+        body = response.json()
+        self.assertNotIn("snapshot_path", body)
+        self.assertIn("has_snapshot", body)
+
+    async def test_the_simulation_and_journal_routes_agree_on_shape(self):
+        """The simulation must not expose more than the journal does.
+
+        Checked as a set comparison rather than field by field, so a field
+        added to one shape and not the other fails here instead of being
+        discovered by a client that receives different objects from two routes
+        describing the same event.
+        """
+        simulated = await self.client.post(
+            "/api/simulation/detection",
+            json={"expected": False, "camera_id": DEFAULT_CAMERA_ID},
+            headers=self.admin_auth,
+        )
+        self.assertEqual(simulated.status_code, 201, simulated.text)
+        event_id = simulated.json()["event"]["id"]
+
+        fetched = await self.client.get(f"/api/logs/{event_id}", headers=self.admin_auth)
+        self.assertEqual(fetched.status_code, 200, fetched.text)
+
+        self.assertEqual(
+            set(simulated.json()["event"].keys()),
+            set(fetched.json().keys()),
+        )
+
+    async def test_the_purge_response_is_typed(self):
+        """The bulk deletion reports the counts the UI needs, and nothing else.
+
+        `with_snapshot` matters specifically: deleting the row does NOT delete
+        the image file. Without that number an administrator applying a
+        retention policy would believe the photographs went with the records,
+        which on biometric data is exactly the belief that must not be wrong.
+        """
+        await self.client.post(
+            "/api/simulation/detection",
+            json={"expected": False, "camera_id": DEFAULT_CAMERA_ID},
+            headers=self.admin_auth,
+        )
+        response = await self.client.delete(
+            "/api/logs/?confirm=true",
+            headers=self.admin_auth,
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual(set(body.keys()), {"deleted", "with_snapshot", "filters"})
+        self.assertEqual(set(body["filters"].keys()), {"camera_id", "status", "before"})
+        self.assertGreaterEqual(body["deleted"], 1)
+        self.assertEqual(body["with_snapshot"], 0)

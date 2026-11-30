@@ -13,8 +13,8 @@
 
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useState } from 'react';
-import { ScrollView, StyleSheet, View } from 'react-native';
+import React, { useCallback, useState } from 'react';
+import { Image, ScrollView, StyleSheet, View } from 'react-native';
 import {
   ActivityIndicator,
   Button,
@@ -27,55 +27,182 @@ import {
   useTheme,
 } from 'react-native-paper';
 
-import { ApiError, logs as logsApi } from '../../src/api/client';
+import { ApiError } from '../../src/api/client';
 import { OUTCOME_BY_REASON, type LogEntry } from '../../src/api/types';
 import { useAuth } from '../../src/auth/AuthContext';
-import { formatRelative, formatTimestampLong } from '../../src/journal/format';
-import { announceDeletedEntry } from '../../src/journal/journalSignals';
+import {
+  formatRelative,
+  formatRetentionDeadline,
+  formatTimestampLong,
+} from '../../src/journal/format';
+import {
+  useDeleteJournalEntry,
+  useEventSnapshot,
+  useJournalEntry,
+} from '../../src/journal/useEvent';
 import { REASON_TEXT, type AppTheme } from '../../src/theme/theme';
 
 /** Reasons that name an identified person. Mirrors the backend invariant. */
 const REASONS_WITH_IDENTITY = ['KNOWN', 'UNEXPECTED_ZONE'];
-/** Reasons for which decision D2 allows a photo to be retained. */
-const REASONS_KEEPING_SNAPSHOT = ['INTRUDER', 'EMPTY_WHITELIST'];
+/**
+ * Reasons for which a photo may be retained at all.
+ *
+ * Mirrors `SNAPSHOT_RETENTION_HOURS` after decision D5, which added the two
+ * identified reasons. Before D5 this list held only the unidentified ones and
+ * this screen told the user that an identified person's photo was discarded
+ * -- a privacy guarantee the backend had stopped making.
+ */
+const REASONS_THAT_MAY_KEEP_A_PHOTO = [
+  'KNOWN',
+  'UNEXPECTED_ZONE',
+  'INTRUDER',
+  'EMPTY_WHITELIST',
+];
 
 /**
  * Explain, for this event, what happened to the photo and why.
  *
- * The reason is derived from the event's own status rather than stored as
- * text, so the explanation cannot drift away from the policy the backend
- * actually applies.
+ * Derived from the event's own fields rather than from a copy of the policy
+ * table, so the explanation cannot drift away from what the backend applies.
+ * The three photo states are distinguished by the PAIR (`has_snapshot`,
+ * `snapshot_expires_at`), not by the status: an image with no deadline is
+ * kept until someone removes it, which is a different promise from one on a
+ * clock, and collapsing them would misstate the one that matters.
  */
 function describePhotoPolicy(entry: LogEntry): { title: string; detail: string } {
   if (entry.has_snapshot) {
+    const identified = REASONS_WITH_IDENTITY.includes(entry.status);
+    if (entry.snapshot_expires_at === null) {
+      return {
+        title: 'A photo was kept, with no automatic expiry',
+        detail:
+          'The person was not identified, so the image is the only record of who was ' +
+          'present. Nothing deletes it on a schedule: it stays until an administrator ' +
+          'removes it.',
+      };
+    }
+    const deadline = formatRetentionDeadline(entry.snapshot_expires_at);
+    const when = deadline
+      ? deadline.overdue
+        ? 'Its deadline has passed and it has not been removed yet — nothing runs the ' +
+          'clean-up automatically on this hub.'
+        : `It is scheduled for deletion ${deadline.text}.`
+      : '';
     return {
-      title: 'A photo was kept',
+      title: 'A photo was kept, on a short clock',
       detail:
-        'The person was not identified, so the image is the only record of who was ' +
-        'present. It is stored on the hub and is readable by an administrator only.',
+        (identified
+          ? 'The person was identified, and the image is kept only long enough to ' +
+            'check that it really was them rather than a photograph held up to the ' +
+            'camera — the system performs no liveness check. '
+          : 'The image is kept for verification. ') + when,
     };
   }
-  if (REASONS_WITH_IDENTITY.includes(entry.status)) {
-    return {
-      title: 'No photo was kept',
-      detail:
-        'The person was identified, so their name is already in this entry. An extra ' +
-        'image would be biometric data with no purpose, and is discarded even when the ' +
-        'camera loop supplies one.',
-    };
-  }
-  if (REASONS_KEEPING_SNAPSHOT.includes(entry.status)) {
+  if (REASONS_THAT_MAY_KEEP_A_PHOTO.includes(entry.status)) {
     return {
       title: 'No photo available',
       detail:
-        'This kind of event may retain a photo, but none was recorded for it — the ' +
-        'entry was created without an image.',
+        'This kind of event may retain a photo, but none is attached to this entry — ' +
+        'either none was recorded, or it has already been deleted under the retention ' +
+        'policy.',
     };
   }
   return {
     title: 'No photo was kept',
     detail: 'This is an equipment fault. No person was involved, so there is nothing to show.',
   };
+}
+
+/**
+ * The event's photo, loaded separately from the event itself.
+ *
+ * A child component rather than inline code, for one mechanical reason: this
+ * screen returns early while the event is loading or missing, and a hook
+ * cannot sit behind an early return. Mounting it only once an event exists
+ * also means the request is never issued for an event that turned out to be a
+ * 404.
+ *
+ * The image arrives as a data URI because `<Image>` cannot send an
+ * Authorization header -- see `requestImageDataUri` in the API client.
+ */
+function EventSnapshot({ entry }: { entry: LogEntry }) {
+  const theme = useTheme<AppTheme>();
+  const query = useEventSnapshot(entry.id, entry.has_snapshot);
+
+  if (!entry.has_snapshot) {
+    return null;
+  }
+
+  // A 404 is a genuine outcome, not a malfunction: the retention sweeper can
+  // delete the file between this event loading and the image being asked for.
+  // Reported as its own sentence, because "could not load" would read as a
+  // network problem and send the operator looking in the wrong place.
+  const gone = query.error instanceof ApiError && query.error.status === 404;
+
+  return (
+    <Card mode="contained" style={[styles.card, { backgroundColor: theme.colors.surface }]}>
+      <View style={styles.snapshotBlock}>
+        <Text variant="labelMedium" style={{ opacity: 0.6 }}>
+          Captured face
+        </Text>
+
+        {query.isPending ? (
+          <View style={[styles.snapshotFrame, styles.snapshotCentre]}>
+            <ActivityIndicator accessibilityLabel="Loading the photo" />
+          </View>
+        ) : null}
+
+        {query.isError ? (
+          <View
+            style={[
+              styles.snapshotFrame,
+              styles.snapshotCentre,
+              { backgroundColor: theme.colors.surfaceVariant },
+            ]}
+          >
+            <MaterialCommunityIcons
+              name={gone ? 'image-off-outline' : 'cloud-off-outline'}
+              size={32}
+              color={theme.colors.onSurfaceVariant}
+            />
+            <Text variant="bodySmall" style={styles.centeredText}>
+              {gone
+                ? 'The photo is no longer on the hub. The entry still refers to it, so it ' +
+                  'was removed after this event was recorded.'
+                : query.error instanceof ApiError
+                  ? query.error.message
+                  : 'The photo could not be loaded.'}
+            </Text>
+            {gone ? null : (
+              <Button compact onPress={() => void query.refetch()}>
+                Try again
+              </Button>
+            )}
+          </View>
+        ) : null}
+
+        {query.data ? (
+          <>
+            <Image
+              source={{ uri: query.data }}
+              style={[
+                styles.snapshotFrame,
+                { backgroundColor: theme.colors.surfaceVariant },
+              ]}
+              // Contain, never cover: a cropped face is evidence, and cover
+              // would silently cut part of it to fill the frame.
+              resizeMode="contain"
+              accessibilityLabel={`Face recorded by camera ${entry.camera_id}`}
+            />
+            <Text variant="bodySmall" style={{ opacity: 0.6 }}>
+              Recorded by {entry.camera_id}. This image is held on the hub and is not
+              copied anywhere else.
+            </Text>
+          </>
+        ) : null}
+      </View>
+    </Card>
+  );
 }
 
 function DetailRow({
@@ -121,39 +248,25 @@ export default function EventDetailScreen() {
   const { role } = useAuth();
   const { id } = useLocalSearchParams<{ id: string }>();
 
-  const [entry, setEntry] = useState<LogEntry | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [notFound, setNotFound] = useState(false);
   const [confirmVisible, setConfirmVisible] = useState(false);
-  const [deleting, setDeleting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
-    if (!id) {
-      return;
-    }
-    setLoading(true);
-    setError(null);
-    setNotFound(false);
-    try {
-      setEntry(await logsApi.get(id));
-    } catch (caught) {
-      if (caught instanceof ApiError && caught.status === 404) {
-        setNotFound(true);
-      } else {
-        setError(
-          caught instanceof ApiError ? caught.message : 'The event could not be loaded.',
-        );
-      }
-    } finally {
-      setLoading(false);
-    }
-  }, [id]);
+  const query = useJournalEntry(id);
+  const deletion = useDeleteJournalEntry();
+  const entry: LogEntry | null = query.data ?? null;
 
-  useEffect(() => {
-    void load();
-  }, [load]);
+  // A 404 is told apart from a transport failure, because they mean different
+  // things to the reader: the entry is gone or belongs to another hub, versus
+  // the server could not be reached. Note the backend answers 404 -- not 403
+  // -- for an event of another hub: a 403 would confirm the id exists, which
+  // is itself information about someone else's system.
+  const notFound = query.error instanceof ApiError && query.error.status === 404;
+  const loadError =
+    query.isError && !notFound
+      ? query.error instanceof ApiError
+        ? query.error.message
+        : 'The event could not be loaded.'
+      : null;
 
   const goBack = useCallback(() => {
     // Opened directly from a URL there is no history to go back to, so the
@@ -169,13 +282,11 @@ export default function EventDetailScreen() {
     if (!id) {
       return;
     }
-    setDeleting(true);
     try {
-      await logsApi.remove(id);
-      // Announced only AFTER the backend confirmed it: removing the row from
-      // the list on an optimistic assumption would hide an entry that is
-      // still in the journal.
-      announceDeletedEntry(id);
+      // The journal lists are invalidated by the mutation itself, after the
+      // backend confirmed the deletion. Removing the row optimistically would
+      // hide an entry that is still in the journal if the request failed.
+      await deletion.mutateAsync(id);
       setConfirmVisible(false);
       goBack();
     } catch (caught) {
@@ -183,12 +294,10 @@ export default function EventDetailScreen() {
       setNotice(
         caught instanceof ApiError ? caught.message : 'The event could not be deleted.',
       );
-    } finally {
-      setDeleting(false);
     }
-  }, [goBack, id]);
+  }, [deletion, goBack, id]);
 
-  if (loading) {
+  if (query.isPending) {
     return (
       <View style={styles.center}>
         <ActivityIndicator size="large" accessibilityLabel="Loading the event" />
@@ -215,7 +324,7 @@ export default function EventDetailScreen() {
     );
   }
 
-  if (error || !entry) {
+  if (loadError || !entry) {
     return (
       <View style={styles.center}>
         <MaterialCommunityIcons
@@ -225,9 +334,9 @@ export default function EventDetailScreen() {
         />
         <Text variant="titleMedium">The event could not be loaded</Text>
         <Text variant="bodyMedium" style={styles.centeredText}>
-          {error ?? 'Unknown error.'}
+          {loadError ?? 'Unknown error.'}
         </Text>
-        <Button mode="contained" onPress={() => void load()}>
+        <Button mode="contained" onPress={() => void query.refetch()}>
           Try again
         </Button>
       </View>
@@ -307,6 +416,8 @@ export default function EventDetailScreen() {
           </View>
         </Card>
 
+        <EventSnapshot entry={entry} />
+
         <Card mode="contained" style={[styles.card, { backgroundColor: theme.colors.surface }]}>
           <View style={styles.cardInner}>
             <DetailRow
@@ -359,13 +470,13 @@ export default function EventDetailScreen() {
             </Text>
           </Dialog.Content>
           <Dialog.Actions>
-            <Button onPress={() => setConfirmVisible(false)} disabled={deleting}>
+            <Button onPress={() => setConfirmVisible(false)} disabled={deletion.isPending}>
               Keep it
             </Button>
             <Button
               onPress={() => void remove()}
-              loading={deleting}
-              disabled={deleting}
+              loading={deletion.isPending}
+              disabled={deletion.isPending}
               textColor={theme.outcomes.ALERT.accent}
             >
               Delete
@@ -415,6 +526,24 @@ const styles = StyleSheet.create({
   },
   cardInner: {
     paddingVertical: 4,
+  },
+  snapshotBlock: {
+    padding: 16,
+    gap: 10,
+  },
+  snapshotFrame: {
+    width: '100%',
+    // Fixed height so the card does not jump when the image finishes loading.
+    // A frame that resized on arrival would move the delete button under the
+    // reader's finger.
+    height: 260,
+    borderRadius: 12,
+  },
+  snapshotCentre: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    padding: 16,
   },
   detailRow: {
     flexDirection: 'row',

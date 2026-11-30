@@ -83,6 +83,18 @@ export function getApiBaseUrl(): string {
   return config.baseUrl;
 }
 
+/**
+ * The address compiled into this bundle, ignoring anything stored at runtime.
+ *
+ * Exposed so the settings card can offer "back to the default" without
+ * knowing how the default is derived, and so it can show the two values side
+ * by side -- which is what explains to the user why the app is talking to an
+ * address they do not remember entering.
+ */
+export function getBuildTimeApiBaseUrl(): string {
+  return defaultBaseUrl();
+}
+
 /** An error carrying the HTTP status, so callers can branch on it. */
 export class ApiError extends Error {
   readonly status: number;
@@ -224,6 +236,99 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   return parsed as T;
 }
 
+/**
+ * Turn image bytes into something `<Image source={{ uri }}>` accepts, on
+ * every platform.
+ *
+ * Why a data URI and not `URL.createObjectURL`: React Native does not
+ * implement blob URLs, so the object-URL approach works on web and silently
+ * yields a broken image on the phone -- the failure mode that only appears
+ * after the APK is installed. `FileReader.readAsDataURL` is implemented on
+ * both, so there is one code path instead of a platform branch that is only
+ * ever tested on one platform.
+ *
+ * The cost is base64's ~33% inflation while the string is held. A face crop
+ * is tens of kilobytes, so this is irrelevant here -- it would NOT be for
+ * full frames, which is a reason the hub stores crops.
+ */
+function blobToDataUri(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () =>
+      reject(
+        new ApiError(0, 'The photo could not be decoded on this device.', reader.error),
+      );
+    reader.onload = () => {
+      const result = reader.result;
+      if (typeof result === 'string' && result.startsWith('data:')) {
+        resolve(result);
+        return;
+      }
+      reject(new ApiError(0, 'The photo arrived in an unreadable form.', result));
+    };
+    reader.readAsDataURL(blob);
+  });
+}
+
+/**
+ * Fetch an authenticated image and return it as a data URI.
+ *
+ * Separate from `request` because the response is bytes, not JSON, while the
+ * ERROR response still is JSON -- so the failure path reuses `formatDetail`
+ * and the success path does not go near `JSON.parse`.
+ *
+ * This exists at all because `<Image>` cannot send an Authorization header.
+ * Passing the route's URL straight to `<Image>` would issue an unauthenticated
+ * request and get a 401, which renders as a blank box with no error anywhere.
+ */
+async function requestImageDataUri(path: string): Promise<string> {
+  if (!config.baseUrl) {
+    throw new ApiError(0, 'API address not configured.', null);
+  }
+
+  const headers: Record<string, string> = { Accept: 'image/jpeg,image/png' };
+  const token = await config.getToken();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(config.baseUrl + path, { method: 'GET', headers });
+  } catch (cause) {
+    throw new ApiError(
+      0,
+      `Could not reach the server at ${config.baseUrl}.`,
+      cause,
+    );
+  }
+
+  if (response.status === 401) {
+    config.onUnauthorized?.();
+  }
+
+  if (!response.ok) {
+    const text = await response.text();
+    let detail: unknown = text;
+    try {
+      const parsed = JSON.parse(text);
+      detail =
+        parsed && typeof parsed === 'object' && 'detail' in parsed
+          ? (parsed as { detail: unknown }).detail
+          : parsed;
+    } catch {
+      // Not JSON; the raw text is the best description available.
+    }
+    throw new ApiError(
+      response.status,
+      formatDetail(detail, `The photo could not be loaded (status ${response.status}).`),
+      detail,
+    );
+  }
+
+  return blobToDataUri(await response.blob());
+}
+
 // -- authentication ---------------------------------------------------------
 
 export const auth = {
@@ -272,14 +377,29 @@ export const people = {
 export const cameras = {
   list: () => request<Camera[]>('/api/cameras/'),
 
+  /**
+   * One camera by id.
+   *
+   * Readable by any signed-in user, like the listing: the journal needs
+   * camera names to be readable. Exists so the detail screen can load from
+   * its own address rather than only from data handed over by the list.
+   */
+  get: (cameraId: string) =>
+    request<Camera>(`/api/cameras/${encodeURIComponent(cameraId)}`),
+
   create: (camera: CameraCreate) =>
     request<Camera>('/api/cameras/', { method: 'POST', body: camera }),
 
   update: (cameraId: string, changes: CameraUpdate) =>
-    request<Camera>(`/api/cameras/${cameraId}`, { method: 'PUT', body: changes }),
+    request<Camera>(`/api/cameras/${encodeURIComponent(cameraId)}`, {
+      method: 'PUT',
+      body: changes,
+    }),
 
   remove: (cameraId: string) =>
-    request<{ message: string }>(`/api/cameras/${cameraId}`, { method: 'DELETE' }),
+    request<{ message: string }>(`/api/cameras/${encodeURIComponent(cameraId)}`, {
+      method: 'DELETE',
+    }),
 };
 
 // -- journal ----------------------------------------------------------------
@@ -299,6 +419,18 @@ export const logs = {
 
   /** Values worth offering in the filter control. */
   filterOptions: () => request<JournalFilterOptions>('/api/logs/filter-options'),
+
+  /**
+   * The photo attached to one event, as a data URI ready for `<Image>`.
+   *
+   * Only call it when `has_snapshot` is true: an event without one answers
+   * 404, which is correct but means a pointless request. A 404 here can also
+   * mean the retention sweeper removed the file between loading the event and
+   * asking for the image, so the caller must handle it rather than treat it
+   * as impossible.
+   */
+  snapshot: (id: string) =>
+    requestImageDataUri(`/api/logs/${encodeURIComponent(id)}/snapshot`),
 
   /** Bulk delete. Irreversible; the backend refuses it without confirm=true. */
   purge: (query: PurgeQuery) =>

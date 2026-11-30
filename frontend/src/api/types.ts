@@ -135,8 +135,25 @@ export interface CameraCreate {
   name: string;
   kind?: CameraKind;
   source?: string | null;
+  /**
+   * Whether the camera takes part in surveillance.
+   *
+   * Defaults to `true` server-side. A disabled camera does not merely stop
+   * being listed: a detection arriving from it is recorded as
+   * `CAMERA_DISABLED`, which is a FAULT, so the zone is knowingly unwatched
+   * rather than quietly ignored.
+   */
+  enabled?: boolean;
 }
 
+/**
+ * Partial update of a camera.
+ *
+ * `camera_id` is absent on purpose, mirroring the backend: it is written into
+ * `allowed_cameras` and into every journal row, so renaming it would
+ * invalidate permissions and orphan recorded events. The display name is what
+ * changes instead.
+ */
 export type CameraUpdate = Partial<Omit<CameraCreate, 'camera_id'>>;
 
 // -- journal ----------------------------------------------------------------
@@ -144,10 +161,11 @@ export type CameraUpdate = Partial<Omit<CameraCreate, 'camera_id'>>;
 /**
  * One surveillance event.
  *
- * `snapshot_path` is deliberately absent from the API: the photo of an
- * unidentified person is biometric data and is served on a separate
- * ADMIN-only route. The client only needs `has_snapshot` to show an
- * indicator.
+ * `snapshot_path` is deliberately absent from the API: it names a location on
+ * the hub's disk. The image itself is served by
+ * `GET /api/logs/{id}/snapshot`, under the same access rule as the event —
+ * which since decision D6 means any signed-in account of a hub can read any
+ * photo of that hub, enrolled people included.
  */
 export interface LogEntry {
   id: string;
@@ -158,6 +176,24 @@ export interface LogEntry {
   status: DetectionReason;
   timestamp: string | null;
   has_snapshot: boolean;
+  /**
+   * When the photo must be deleted, or `null`.
+   *
+   * `null` means two DIFFERENT things and the pair with `has_snapshot` is
+   * what tells them apart:
+   *
+   * - `has_snapshot: false` -- there is no photo, so no deadline.
+   * - `has_snapshot: true` -- the photo has NO automatic expiry. That is an
+   *   unidentified person's image, kept until an administrator removes it.
+   *
+   * Read as "no photo", the second case would hide exactly the images that
+   * are the only record of who was present.
+   *
+   * It comes from the backend rather than being derived here from `status`:
+   * the stored value is the promise made at CAPTURE time, so a photo taken
+   * under a 24-hour policy still shows 24 hours after the policy is relaxed.
+   */
+  snapshot_expires_at: string | null;
 }
 
 export interface LogPage {

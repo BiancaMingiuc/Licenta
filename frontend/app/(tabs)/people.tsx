@@ -27,6 +27,7 @@ import {
 } from 'react-native-paper';
 
 import type { UserRole } from '../../src/api/types';
+import { RoleGate } from '../../src/auth/RoleGate';
 import { PersonRow } from '../../src/people/PersonRow';
 import { ROLES, ROLE_ORDER } from '../../src/people/roles';
 import {
@@ -36,7 +37,7 @@ import {
 } from '../../src/people/usePeople';
 import type { AppTheme } from '../../src/theme/theme';
 
-export default function PeopleScreen() {
+function PeopleContent() {
   const theme = useTheme<AppTheme>();
   const router = useRouter();
   const people = usePeople();
@@ -199,6 +200,14 @@ export default function PeopleScreen() {
         />
       ) : null}
     </View>
+  );
+}
+
+export default function PeopleScreen() {
+  return (
+    <RoleGate allow={['ADMIN']}>
+      <PeopleContent />
+    </RoleGate>
   );
 }
 

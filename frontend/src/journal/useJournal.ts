@@ -1,30 +1,36 @@
 /**
  * Journal data: filters, paging and loading state.
  *
- * Why this is a separate file rather than code inside the screen: the caching
- * library is still an open architectural decision. Every request the journal
- * makes goes through here, so adopting one later replaces this file and
- * touches no screen.
+ * The screen's contract is unchanged; what changed is who keeps the data. It
+ * now lives in the shared query cache, which removes two pieces of
+ * hand-written machinery and one whole file:
  *
- * Two things in here are correctness, not convenience:
+ * - **The request counter is gone.** Toggling filters quickly issues
+ *   overlapping requests that do not come back in order. Previously a
+ *   sequence number discarded late answers, because a slow response for an
+ *   abandoned filter would otherwise overwrite the current one. Now each
+ *   filter combination is its OWN cache entry, so a late answer is written
+ *   where it belongs and simply is not the entry being rendered.
  *
- * 1. **Filters are sent to the server.** The list is paginated, so filtering
- *    the loaded rows would describe only those rows while `total` still
- *    counted the whole journal. The screen would report "3 events" out of
- *    hundreds, which on an audit journal is worse than no filter at all.
+ * - **`journalSignals.ts` is gone.** Deleting an event from the detail screen
+ *   used to announce the deleted id so the list could remove that row without
+ *   refetching. The infinite query refetches every page it already holds, in
+ *   place, so the scrolled position survives invalidation and the deletion
+ *   needs no channel of its own.
  *
- * 2. **Responses are matched to the request that asked for them.** Toggling
- *    filters quickly issues overlapping requests, and they do not necessarily
- *    come back in order. Without the sequence guard below, a slow response for
- *    an abandoned filter can overwrite the result of the current one, leaving
- *    the screen showing rows that contradict the selected filters.
+ * What did NOT change, because it is correctness rather than plumbing:
+ * filters are applied by the DATABASE. The list is paginated, so filtering
+ * loaded rows would describe only those rows while `total` still counted the
+ * whole journal -- the screen would report "3 events" out of hundreds, which
+ * on an audit journal is worse than having no filter at all.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
+import { useCallback, useMemo, useState } from 'react';
 
 import { ApiError, logs as logsApi } from '../api/client';
+import { queryKeys } from '../api/queryClient';
 import type { DetectionReason, LogEntry } from '../api/types';
-import { drainDeletedEntries, subscribeToDeletions } from './journalSignals';
 
 export const PAGE_SIZE = 25;
 
@@ -61,16 +67,23 @@ export function countActiveFilters(filters: JournalFilters): number {
 /**
  * Turn a preset into the `since` bound the backend expects.
  *
- * Computed on the device and sent as an absolute UTC instant rather than as
- * "7d", so the server never has to guess which clock the window refers to.
+ * Resolved here, at request time, rather than stored in the cache key:
+ * "the last 7 days" is a window that moves with the clock, and freezing it
+ * into the key would make the key differ on every render.
+ *
+ * Sent as an absolute UTC instant so the server never has to guess which
+ * clock the window refers to.
  */
 function sinceFromPreset(preset: DatePreset): string | undefined {
   if (preset === 'all') {
     return undefined;
   }
   const days = preset === 'today' ? 1 : preset === '7d' ? 7 : 30;
-  const from = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
-  return from.toISOString();
+  return new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+}
+
+function messageFor(error: unknown, fallback: string): string {
+  return error instanceof ApiError ? error.message : fallback;
 }
 
 export interface JournalState {
@@ -89,175 +102,94 @@ export interface JournalState {
   setFilters: (next: JournalFilters) => void;
   refresh: () => void;
   loadMore: () => void;
-  /** Drop one entry locally after the backend confirmed its deletion. */
-  forget: (id: string) => void;
 }
 
 export function useJournal(): JournalState {
-  const [filters, setFiltersState] = useState<JournalFilters>(EMPTY_FILTERS);
-  const [entries, setEntries] = useState<LogEntry[]>([]);
-  const [total, setTotal] = useState(0);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [cameraOptions, setCameraOptions] = useState<string[]>([]);
+  const [filters, setFilters] = useState<JournalFilters>(EMPTY_FILTERS);
 
-  // Identifies the most recent request. A response whose number is not the
-  // current one belongs to an abandoned filter and is discarded.
-  const requestId = useRef(0);
-  // Kept in a ref as well as in state: `loadMore` must read the offset at the
-  // moment it fires, and state updates are not immediate.
-  const loadedCount = useRef(0);
-
-  const fetchPage = useCallback(
-    async (next: JournalFilters, mode: 'replace' | 'refresh' | 'append') => {
-      const ticket = ++requestId.current;
-      const offset = mode === 'append' ? loadedCount.current : 0;
-
-      if (mode === 'append') {
-        setLoadingMore(true);
-      } else if (mode === 'refresh') {
-        setRefreshing(true);
-      } else {
-        setLoading(true);
-      }
-      setError(null);
-
-      try {
-        const page = await logsApi.list({
-          camera_id: next.cameraId ?? undefined,
-          status: next.status ?? undefined,
-          since: sinceFromPreset(next.datePreset),
-          limit: PAGE_SIZE,
-          offset,
-        });
-
-        if (ticket !== requestId.current) {
-          return;
-        }
-
-        setTotal(page.total);
-        if (mode === 'append') {
-          // Deduplicated by id: a new event written between two page requests
-          // shifts every row by one, which would otherwise make the last row
-          // of the previous page reappear as the first of this one.
-          setEntries((current) => {
-            const known = new Set(current.map((item) => item.id));
-            const merged = [...current, ...page.items.filter((item) => !known.has(item.id))];
-            loadedCount.current = merged.length;
-            return merged;
-          });
-        } else {
-          loadedCount.current = page.items.length;
-          setEntries(page.items);
-        }
-      } catch (caught) {
-        if (ticket !== requestId.current) {
-          return;
-        }
-        setError(
-          caught instanceof ApiError ? caught.message : 'The journal could not be loaded.',
-        );
-      } finally {
-        if (ticket === requestId.current) {
-          setLoading(false);
-          setRefreshing(false);
-          setLoadingMore(false);
-        }
-      }
+  const page = useInfiniteQuery({
+    queryKey: queryKeys.journalList({
+      cameraId: filters.cameraId,
+      status: filters.status,
+      datePreset: filters.datePreset,
+    }),
+    queryFn: ({ pageParam }) =>
+      logsApi.list({
+        camera_id: filters.cameraId ?? undefined,
+        status: filters.status ?? undefined,
+        since: sinceFromPreset(filters.datePreset),
+        limit: PAGE_SIZE,
+        offset: pageParam,
+      }),
+    initialPageParam: 0,
+    getNextPageParam: (lastPage, allPages) => {
+      const loaded = allPages.reduce((count, loadedPage) => count + loadedPage.items.length, 0);
+      // `undefined` means "no further pages", which is what drives `hasMore`.
+      // Compared against the server's own total rather than against a full
+      // page, so a page shortened by a concurrent deletion does not read as
+      // the end of the journal.
+      return loaded < lastPage.total ? loaded : undefined;
     },
-    [],
-  );
+  });
 
-  // Camera options are loaded once: they change only when a new camera starts
-  // reporting, which pull-to-refresh picks up.
-  const loadCameraOptions = useCallback(async () => {
-    try {
-      const options = await logsApi.filterOptions();
-      setCameraOptions(options.cameras);
-    } catch {
-      // A filter control that cannot be populated must not break the journal
-      // itself: the list is the screen's purpose, the filter is an aid.
-      setCameraOptions([]);
-    }
-  }, []);
+  // Camera options come from the journal, not from the camera registry: a
+  // camera that was deleted but still has recorded events must stay reachable
+  // by filter, or the journal would hide evidence instead of selecting it.
+  const options = useQuery({
+    queryKey: queryKeys.journalFilterOptions,
+    queryFn: () => logsApi.filterOptions(),
+    // A filter control that cannot be populated must not break the journal
+    // itself: the list is the screen's purpose, the filter is an aid.
+    retry: false,
+  });
 
-  useEffect(() => {
-    void fetchPage(filters, 'replace');
-  }, [fetchPage, filters]);
-
-  useEffect(() => {
-    void loadCameraOptions();
-  }, [loadCameraOptions]);
-
-  // A deletion performed on the detail screen removes exactly that row here,
-  // rather than refetching -- a refetch would discard every page already
-  // scrolled through.
-  useEffect(() => {
-    const apply = () => {
-      const ids = drainDeletedEntries();
-      if (ids.length === 0) {
-        return;
+  const entries = useMemo(() => {
+    const seen = new Set<string>();
+    const merged: LogEntry[] = [];
+    for (const loadedPage of page.data?.pages ?? []) {
+      for (const entry of loadedPage.items) {
+        // Deduplicated by id: an event written between two page requests
+        // shifts every row by one, which would otherwise make the last row of
+        // the previous page reappear as the first of this one.
+        if (!seen.has(entry.id)) {
+          seen.add(entry.id);
+          merged.push(entry);
+        }
       }
-      setEntries((current) => {
-        const remaining = current.filter((item) => !ids.includes(item.id));
-        loadedCount.current = remaining.length;
-        return remaining;
-      });
-      setTotal((current) => Math.max(0, current - ids.length));
-    };
-    // Applied once on mount as well: the deletion may have been announced
-    // while this screen was unmounted.
-    apply();
-    return subscribeToDeletions(apply);
-  }, []);
+    }
+    return merged;
+  }, [page.data]);
 
-  const setFilters = useCallback((next: JournalFilters) => {
-    // Resetting to the first page is required, not cosmetic: keeping the
-    // offset would open the new filter part-way through its results and look
-    // like missing data.
-    loadedCount.current = 0;
-    setFiltersState(next);
-  }, []);
+  // The freshest total is the one from the most recently fetched page: rows
+  // may have been added or deleted since the first page was read.
+  const pages = page.data?.pages ?? [];
+  const total = pages.length > 0 ? pages[pages.length - 1].total : 0;
 
   const refresh = useCallback(() => {
-    void loadCameraOptions();
-    void fetchPage(filters, 'refresh');
-  }, [fetchPage, filters, loadCameraOptions]);
+    void options.refetch();
+    // Refetches every page currently held, in place, so the user keeps their
+    // scroll position instead of being returned to the top.
+    void page.refetch();
+  }, [options, page]);
 
   const loadMore = useCallback(() => {
-    if (loading || loadingMore || refreshing) {
-      return;
+    if (page.hasNextPage && !page.isFetchingNextPage) {
+      void page.fetchNextPage();
     }
-    if (loadedCount.current >= total) {
-      return;
-    }
-    void fetchPage(filters, 'append');
-  }, [fetchPage, filters, loading, loadingMore, refreshing, total]);
-
-  const forget = useCallback((id: string) => {
-    setEntries((current) => {
-      const remaining = current.filter((item) => item.id !== id);
-      loadedCount.current = remaining.length;
-      return remaining;
-    });
-    setTotal((current) => Math.max(0, current - 1));
-  }, []);
+  }, [page]);
 
   return {
     entries,
     total,
-    loading,
-    refreshing,
-    loadingMore,
-    error,
-    hasMore: entries.length < total,
+    loading: page.isPending,
+    refreshing: page.isRefetching && !page.isFetchingNextPage,
+    loadingMore: page.isFetchingNextPage,
+    error: page.isError ? messageFor(page.error, 'The journal could not be loaded.') : null,
+    hasMore: Boolean(page.hasNextPage),
     filters,
-    cameraOptions,
+    cameraOptions: options.data?.cameras ?? [],
     setFilters,
     refresh,
     loadMore,
-    forget,
   };
 }

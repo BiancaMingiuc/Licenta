@@ -9,8 +9,10 @@
  *
  * 2. A network failure (status 0) is shown differently from a rejected
  *    login, together with the address that was tried. On a phone the most
- *    common cause is that `EXPO_PUBLIC_API_URL` still points at localhost,
- *    which on the phone means the phone itself.
+ *    common cause is that the app is pointed at the wrong host, which is why
+ *    the address is EDITABLE here rather than only after sign-in: a wrong
+ *    address makes signing in impossible, so a control behind the login
+ *    screen would be unreachable exactly when it is needed.
  */
 
 import { useRouter } from 'expo-router';
@@ -19,6 +21,7 @@ import { KeyboardAvoidingView, Platform, ScrollView, StyleSheet, View } from 're
 import { Button, Card, HelperText, Text, TextInput, useTheme } from 'react-native-paper';
 
 import { ApiError, getApiBaseUrl } from '../src/api/client';
+import { ServerAddressCard } from '../src/api/ServerAddressCard';
 import { useAuth } from '../src/auth/AuthContext';
 import type { AppTheme } from '../src/theme/theme';
 
@@ -136,6 +139,8 @@ export default function LoginScreen() {
               </Button>
             </Card.Content>
           </Card>
+
+          <ServerAddressCard collapsible />
 
           <Text variant="bodySmall" style={styles.footer}>
             Only people granted application access can sign in. Monitored

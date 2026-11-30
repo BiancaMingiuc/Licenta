@@ -26,7 +26,7 @@
 
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ScrollView, StyleSheet, View } from 'react-native';
 import {
   ActivityIndicator,
@@ -41,8 +41,7 @@ import {
   useTheme,
 } from 'react-native-paper';
 
-import { ApiError, people as peopleApi } from '../../src/api/client';
-import type { PersonDetail } from '../../src/api/types';
+import { ApiError } from '../../src/api/client';
 import { useAuth } from '../../src/auth/AuthContext';
 import { useCameras } from '../../src/cameras/useCameras';
 import { EventRow } from '../../src/journal/EventRow';
@@ -53,7 +52,7 @@ import {
   type PersonFormValues,
 } from '../../src/people/PersonForm';
 import { ROLES, demotionClearsPassword, roleLabel } from '../../src/people/roles';
-import { deletePerson, updatePerson } from '../../src/people/usePeople';
+import { useDeletePerson, usePerson, useUpdatePerson } from '../../src/people/usePeople';
 import type { AppTheme } from '../../src/theme/theme';
 
 /** Which destructive action the confirmation dialog is asking about. */
@@ -66,37 +65,47 @@ export default function PersonDetailScreen() {
   const { user } = useAuth();
   const cameras = useCameras();
 
-  const [person, setPerson] = useState<PersonDetail | null>(null);
   const [values, setValues] = useState<PersonFormValues | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
-  const [submitting, setSubmitting] = useState(false);
   const [confirming, setConfirming] = useState<Confirming>('none');
   const [notice, setNotice] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
-    if (!id) {
-      return;
-    }
-    setLoading(true);
-    setLoadError(null);
-    try {
-      const loaded = await peopleApi.get(id);
-      setPerson(loaded);
-      setValues(personToFormValues(loaded));
-    } catch (caught) {
-      setLoadError(
-        caught instanceof ApiError ? caught.message : 'This person could not be loaded.',
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, [id]);
+  const query = usePerson(id);
+  const update = useUpdatePerson();
+  const removal = useDeletePerson();
+
+  const person = query.data ?? null;
+  const submitting = update.isPending || removal.isPending;
+  const loadError = query.isError
+    ? query.error instanceof ApiError
+      ? query.error.message
+      : 'This person could not be loaded.'
+    : null;
+
+  /**
+   * Which person the form was filled in from.
+   *
+   * The form is seeded ONCE per person, not on every arriving response, and
+   * the distinction is the whole reason this ref exists. A cached query hands
+   * back a new object after each background refetch -- on web, simply
+   * returning to the browser tab triggers one -- so seeding on every response
+   * would silently discard half-typed edits. Setting this to `null` is the
+   * explicit way to ask for a re-seed, which is what a successful save does.
+   */
+  const seededFor = useRef<string | null>(null);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    if (person && seededFor.current !== person.id) {
+      seededFor.current = person.id;
+      setValues(personToFormValues(person));
+    }
+  }, [person]);
+
+  /** Take the authoritative state after a write, and refill the form from it. */
+  const reseed = async () => {
+    seededFor.current = null;
+    await query.refetch();
+  };
 
   const changes = useMemo(
     () => (person && values ? diffPerson(person, values) : {}),
@@ -113,19 +122,16 @@ export default function PersonDetailScreen() {
     if (!person || !values || unchanged) {
       return;
     }
-    setSubmitting(true);
     setSaveError(null);
     try {
-      await updatePerson(person.id, changes);
-      // Reloaded rather than patched from the response: the backend derives
-      // `has_app_access` and may clear the password hash, so the authoritative
-      // state after a role change is the one it returns on a fresh read.
-      await load();
+      await update.mutateAsync({ id: person.id, changes });
+      // Re-read rather than patched from the response: the backend derives
+      // `has_app_access` and may clear the password hash, so the
+      // authoritative state after a role change is a fresh read.
+      await reseed();
       setNotice('Changes saved.');
     } catch (caught) {
       setSaveError(caught instanceof ApiError ? caught.message : 'The changes were not saved.');
-    } finally {
-      setSubmitting(false);
     }
   };
 
@@ -134,20 +140,17 @@ export default function PersonDetailScreen() {
       return;
     }
     setConfirming('none');
-    setSubmitting(true);
     setSaveError(null);
     try {
       // null, not an empty array: the backend distinguishes "not sent" from
       // "sent as null", and only null erases the stored vector.
-      await updatePerson(person.id, { embedding: null });
-      await load();
+      await update.mutateAsync({ id: person.id, changes: { embedding: null } });
+      await reseed();
       setNotice('The enrolled face was deleted. The recorded events are unchanged.');
     } catch (caught) {
       setSaveError(
         caught instanceof ApiError ? caught.message : 'The face could not be deleted.',
       );
-    } finally {
-      setSubmitting(false);
     }
   };
 
@@ -156,20 +159,18 @@ export default function PersonDetailScreen() {
       return;
     }
     setConfirming('none');
-    setSubmitting(true);
     setSaveError(null);
     try {
-      await deletePerson(person.id);
+      await removal.mutateAsync(person.id);
       router.replace('/(tabs)/people');
     } catch (caught) {
       setSaveError(
         caught instanceof ApiError ? caught.message : 'The person could not be deleted.',
       );
-      setSubmitting(false);
     }
   };
 
-  if (loading && !person) {
+  if (query.isPending && !person) {
     return (
       <View style={styles.center}>
         <ActivityIndicator size="large" accessibilityLabel="Loading the person" />
@@ -189,7 +190,7 @@ export default function PersonDetailScreen() {
         <Text variant="bodyMedium" style={styles.centeredText}>
           {loadError ?? 'No data was returned for this id.'}
         </Text>
-        <Button mode="contained" onPress={() => void load()}>
+        <Button mode="contained" onPress={() => void query.refetch()}>
           Try again
         </Button>
         <Button onPress={() => router.replace('/(tabs)/people')}>Back to the list</Button>

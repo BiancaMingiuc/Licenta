@@ -12,7 +12,7 @@ Protecția datelor: fotografia se păstrează exclusiv pentru persoanele neident
 
 ## Scopul proiectului
 
-Proiectul urmărește un sistem de recunoaștere facială și control al accesului, cu țintă de rulare offline pe Raspberry Pi 4 Model B cu 2 GB RAM. Contribuția științifică planificată este măsurarea inferenței AI de bază și apoi compararea ei cu o implementare optimizată hardware în C/C++ pentru ARM NEON.
+Proiectul urmărește un sistem de recunoaștere facială și control al accesului, cu țintă de rulare offline pe Raspberry Pi 4 Model B. Placa achiziționată are **4 GB RAM**, nu 2 GB — vezi jurnalul din 30 noiembrie 2026 pentru specificațiile exacte și pentru decizia de a măsura pe 4 GB nativ. Contribuția științifică planificată este măsurarea inferenței AI de bază și apoi compararea ei cu o implementare optimizată hardware în C/C++ pentru ARM NEON.
 
 Ordinea de lucru stabilită:
 
@@ -355,6 +355,377 @@ Soluția aleasă pentru un sistem offline: **modul RTC pe magistrala I2C**
 internet exact pe planul care trebuie să rămână autonom. A treia variantă —
 marcarea logurilor ca nesigure până la prima sincronizare — este corectă, dar
 greu de apărat.
+
+## D4 — Stratul de date în aplicație: TanStack Query (23 noiembrie 2026)
+
+**Decizie luată de utilizatoare**, după clarificarea unei confuziii care a ținut
+întrebarea deschisă trei sesiuni: TanStack Query a fost refuzat inițial pentru
+că numele sugera cloud. Nu are nicio legătură: e un pachet npm care rulează
+integral pe dispozitiv, fără cont și fără server, iar singurele cereri de rețea
+pe care le face sunt cele către FastAPI-ul local.
+
+Decizia reală era: *cod de invalidare scris de mână în fiecare ecran* versus *o
+bibliotecă*. S-a ales biblioteca.
+
+### Problema pe care o rezolvă
+
+Când un ecran modifică date, listele deja încărcate nu știu. Înainte de D4
+existau **două canale de invalidare scrise de mână, cu forme diferite**:
+
+| Fișier (șters) | Forma | De ce era diferit |
+|---|---|---|
+| `frontend/src/journal/journalSignals.ts` | transmitea id-urile șterse | jurnalul e paginat; o reîncărcare ar fi aruncat toate paginile derulate |
+| `frontend/src/people/peopleSignals.ts` | contor de versiune monoton | `GET /api/whitelist/` întoarce tot într-un răspuns, deci reîncărcarea nu pierde nimic |
+
+Nu erau linii duplicate — erau două mecanisme de ținut minte simultan. Ecranul
+de camere ar fi adăugat al treilea, înrolarea feței al patrulea.
+
+### Ce înlocuiește
+
+`frontend/src/api/queryClient.ts`: un singur registru de chei plus politica de
+reîncercare. Fiecare mutație declară ce chei a afectat, iar invalidarea se face
+**pe prefix** — `['journal']` acoperă toate combinațiile de filtre ținute în
+cache, nu doar cea afișată.
+
+Trei proprietăți de corectitudine vin acum din configurație, nu din codul
+ecranelor:
+
+1. **Un răspuns nu poate ajunge pe filtrul greșit.** Datele se stochează sub
+   cheia lor, deci un răspuns întârziat pentru un filtru abandonat se scrie
+   unde îi e locul și nu e cel randat. Contorul de cereri din `useJournal`,
+   care exista exact pentru asta, a fost eliminat — clasa de defect a dispărut,
+   nu paza.
+2. **O cerere la care s-a răspuns nu se reîncearcă.** Un 403, 404, 409 sau 422
+   e verdictul backendului, nu o eroare de transport. Doar `status === 0`
+   (serverul inaccesibil) se reîncearcă, de două ori. Mutațiile **niciodată**:
+   un POST repetat ar înrola de două ori aceeași persoană.
+3. **Cache-ul se golește la deconectare** (`queryClient.clear()` în `signOut`,
+   care e și calea pe care o ia un token revocat prin `onUnauthorized`). Pe
+   laptop, în browser, un al doilea administrator care se autentifica ar fi
+   văzut persoanele și evenimentele citite cu token-ul precedent.
+
+`QueryClientProvider` înconjoară `AuthProvider`, nu invers — altfel
+deconectarea nu ar putea goli cache-ul.
+
+### Capcană rezolvată, de notat pentru ecranele viitoare
+
+Formularele de detaliu se umplu **o singură dată per entitate**, printr-un
+`useRef` care ține id-ul pentru care s-a umplut. Cache-ul întoarce un obiect nou
+după fiecare reîncărcare în fundal, iar pe web simpla revenire în tab-ul
+browserului declanșează una — umplut la fiecare răspuns, formularul ar fi șters
+în liniște modificările pe jumătate tastate. O salvare reușită cere explicit
+reumplerea, punând ref-ul pe `null`.
+
+## D5 — Fotografia persoanei cunoscute se păstrează, cu termen (24 noiembrie 2026)
+
+Cerută de utilizatoare. Amendează D2, care arunca fotografia oricărei persoane
+identificate.
+
+**Motivul tehnic care o justifică.** Sistemul nu are verificare de viu
+(limitarea C1). O fotografie a unei persoane înrolate, ținută în fața camerei,
+produce un rând `KNOWN`. Fără imagine, rândul acela e **indistinct** de
+persoana reală care trece. Asta ar face ca singurul atac pe care designul îl
+recunoaște să fie și singurul pe care nu îl poate proba.
+
+**Politica nouă:**
+
+| Motiv | Fotografie | Termen |
+|---|---|---|
+| `KNOWN`, `UNEXPECTED_ZONE` | păstrată | scurt, configurabil |
+| `INTRUDER`, `EMPTY_WHITELIST` | păstrată | fără expirare automată |
+| cele trei defecte | niciodată | — |
+
+Partea despre defecte rămâne neschimbată și nu are voie să derive: nu e
+implicată nicio persoană, deci stocarea unei imagini faciale ar colecta date
+biometrice pentru un eveniment de mentenanță.
+
+**Perioada e încă nedecisă** — 24 de ore sau 7 zile, înregistrat ca punctul
+deschis A4. Implementată ca variabilă de mediu
+`SNAPSHOT_RETENTION_HOURS_IDENTIFIED`, implicit 24, deci nu blochează cod.
+Implicitul e varianta scurtă fiindcă atât timp cât decizia e deschisă direcția
+conservatoare e cea care stochează mai puține date biometrice.
+
+### Ce s-a implementat
+
+- `SNAPSHOT_RETENTION_HOURS` plus `may_store_snapshot()` și
+  `snapshot_expires_at()` în `detection_schema.py`, lângă `OUTCOME_BY_REASON`,
+  ca bucla din proces de pe Pi să nu poată ocoli politica.
+  `REASONS_KEEPING_SNAPSHOT` e acum **derivat** din tabel, nu un al doilea
+  literal, deci cele două nu pot fi în dezacord.
+- Migrarea **5**: coloana `snapshot_expires_at` plus un index parțial pentru
+  interogarea măturătorului.
+- `LogRepository.expired_snapshots()` și `clear_snapshot()`.
+- `app/services/snapshot_service.py` — măturătorul, transport-agnostic.
+- `tests/test_snapshots.py` — 12 teste noi. Total: **130**.
+
+### Trei detalii care sunt corectitudine, nu finisaj
+
+**Termenul se scrie pe rând la captură**, nu se recalculează din `timestamp` și
+politica curentă. Motivul e de protecția datelor: perioada de stocare face
+parte din ce i se comunică persoanei vizate la colectare, deci o fotografie
+capturată sub o promisiune de 24 de ore trebuie ștearsă după 24 de ore chiar
+dacă politica se relaxează ulterior la 7 zile. Recalcularea la măturare ar
+extinde în silență o promisiune deja făcută.
+
+**Fișierul se șterge înaintea golirii coloanei.** În ordinea inversă, o cădere
+între cele două operații ar orfelina fișierul permanent: nimic nu ar mai ține
+minte că există, deci nimic nu l-ar mai șterge.
+
+**Garda de cale.** Descoperire din această sesiune: `snapshot_path` **nu e o
+valoare internă** — ajunge ca șir pe `DetectionRequest`, prin HTTP, e stocat
+textual, iar măturătorul șterge apoi fișierul pe care îl numește. Fără gardă,
+lanțul transformă un șir dintr-un corp de cerere într-o **ștergere de fișier
+arbitrar**. Calea se șterge doar dacă `Path(...).resolve()` cade efectiv în
+`SNAPSHOT_DIR`. O cale refuzată se numără și se lasă în pace, fiindcă golirea
+coloanei ar șterge singura dovadă că s-a scris o cale din afara directorului.
+
+### Ce lipsește
+
+Nimic nu apelează măturătorul periodic. Programarea aparține Fazei 3, când
+încep să existe fotografii reale. Vezi C7.
+
+## Documentația structurată — `docs/` (24 noiembrie 2026)
+
+Au fost scrise 11 documente în `docs/`, care descriu sistemul **cum este acum**,
+organizate pe subiecte: arhitectură, model de date, API, frontend, decizii
+D1-D5, securitate și GDPR, pipeline AI, metodologia Fazei 4, dezvoltare, puncte
+deschise.
+
+**Împărțirea rolurilor, ca cele două documente să nu divergă:** `docs/` e
+referința structurată și se corectează pe loc când o afirmație devine falsă.
+Acest fișier rămâne jurnalul de lucru — cronologic, cu deciziile în ordinea în
+care au fost luate și cu ce s-a încercat și a eșuat. Istoria din el nu se
+rescrie.
+
+Regula practică: *„cum funcționează?"* → `docs/`. *„de ce am ajuns aici?"* →
+aici.
+
+## Ecranele de camere — implementate (23 noiembrie 2026)
+
+```
+frontend/app/(tabs)/cameras.tsx     lista zonelor hub-ului
+frontend/app/camera/_layout.tsx     grup de rute, SessionGate + RoleGate
+frontend/app/camera/new.tsx         înregistrare
+frontend/app/camera/[id].tsx        detaliu, editare, activare, ștergere
+frontend/src/cameras/kinds.ts       vocabularul USB / CSI / RTSP
+frontend/src/cameras/CameraRow.tsx  rândul din listă
+frontend/src/cameras/CameraForm.tsx formularul comun creare/editare
+```
+
+Patru decizii de prezentare care sunt corectitudine, nu finisaj:
+
+- **Camera dezactivată e afișată ca zonă nesupravegheată**, cu stilul ambru de
+  defect, nu ca rând gri. Backendul înregistrează o detecție de la ea ca
+  `CAMERA_DISABLED`, adică FAULT — nu o ignoră. Afișată doar ca inactivă, ar
+  ascunde faptul că o parte din perimetru e oarbă.
+- **`camera_id` e afișat ca imuabil, cu motivul.** Intră în `allowed_cameras` și
+  în fiecare rând de jurnal deja scris. La creare e sugerat din nume, cu
+  diacriticele desprinse prin NFD și eliminate — „Intrare Față" devine
+  `intrare_fata`, pentru că „ț" precompus și „ț" cu semn combinator arată
+  identic pe ecran dar sunt șiruri diferite la comparație.
+- **Blocajul la ștergere e vizibil înainte de apăsare.** Pagina listează
+  persoanele cărora camera le e acordată, citite din lista de persoane, fiecare
+  la o apăsare de propria pagină. Backendul refuză ștergerea cu 409 și refuză
+  intenționat să scoată singur camera din permisiunile oamenilor.
+- **`new` e identificator rezervat.** O cameră cu id-ul `new` s-ar crea cu
+  succes și ar fi apoi permanent inaccesibilă, pentru că `/camera/new` rezolvă
+  la formularul de înregistrare. La persoane problema nu există — id-urile sunt
+  UUID-uri generate de backend.
+
+Pagina de cameră afișează și ultimele 5 evenimente de la ea. Răspunde la
+întrebarea pe care o are de fapt un operator: raportează camera ceva? O cameră
+înregistrată care n-a înregistrat nimic e fie neconectată, fie prost
+configurată.
+
+### Trei decalaje găsite pe drum și reparate
+
+1. **`enabled` lipsea din tipul `CameraCreate`** în frontend. Backendul îl
+   acceptă la creare; formularul nu-l putea trimite.
+2. **`GET /api/cameras/{camera_id}` exista în backend, dar nu în clientul HTTP
+   și nu era testată de nimic.** Ecranul de detaliu se încarcă din ea.
+3. **Garda de rol lipsea din ecranul de persoane.** Comentariul din
+   `app/(tabs)/_layout.tsx` afirma că ecranul o aplică; nu o aplica. Un
+   `APP_USER` care tasta `/people` pe web vedea ecranul și o eroare de
+   încărcare. Acum garda înconjoară conținutul, deci hook-urile nici nu se
+   montează și cererea care ar da 403 nu pleacă. Același tipar la camere.
+
+## Spike Etapa A — pipeline-ul de față validat pe laptop (23 noiembrie 2026)
+
+Mediu separat, **aprobat de utilizatoare**: `.venv-ai` (Python 3.12.0, numpy
+2.5.5, opencv-python 5.1.0). Separat de `.venv` pentru că
+`backend/requirements.txt` trebuie să rămână reproductibil pe Raspberry Pi cu
+wheel-uri ARM64, iar OpenCV și PyTorch nu sunt dependențe ale backendului.
+
+```
+spike/download_models.py   descarcă și VALIDEAZĂ cele două modele ONNX
+spike/face_live.py         test live pe camera laptopului
+spike/models/              ignorat de Git (38 MB de greutăți)
+spike/faces/               ignorat de Git (date biometrice)
+```
+
+`.gitignore` a primit și `.venv-ai/` — regula `.venv/` existentă **nu** acoperă
+un folder numit `.venv-ai`, deci fără ea s-ar fi comis tot venv-ul.
+
+### De ce SFace și nu Tiny-ResNet în Etapa A
+
+Etapa A răspunde la o întrebare de **corectitudine**, nu de viteză: separă
+lanțul detecție -> aliniere 112×112×3 -> embedding -> cosinus identitățile?
+Folosind un model despre care se știe că funcționează, se elimină trei din
+cele patru cauze posibile ale unui rezultat prost. Pornind direct cu
+Tiny-ResNet, un rezultat prost nu ar spune dacă vina e în model, în detecție,
+în aliniere sau în comparație.
+
+### Ce s-a verificat
+
+| Verificare | Rezultat |
+|---|---|
+| Cadru gol | nicio față detectată, `None` tratat |
+| `alignCrop` | ieșire **112×112×3 uint8**, exact normalizarea din specificație |
+| `recognizer.feature` | embedding `(1, 128)` float32 |
+| Cosinus cu sine însuși | 1.0 |
+| Vector nul | gardă la 0.0, nu împărțire la zero |
+| Test manual al utilizatoarei | fața proprie versus altă persoană — separă corect |
+
+Similaritatea cosinus e calculată cu numpy, **nu** prin `recognizer.match`,
+pentru că e aceeași aritmetică pe care o face `matching.py` din backend și e
+operația a cărei înlocuire în C/C++ trebuie demonstrată echivalentă în Faza 4.
+
+### Observații ale utilizatoarei și ce înseamnă
+
+**Detectează fețe din fotografii.** Corect: o fotografie a unei feței *este* o
+imagine a unei feței, iar pipeline-ul nu are detecție de viață. Impactul în
+sistemul D3 nu e intrarea neautorizată (nu există yală), ci **suprimarea
+alertei**: o poză a unei persoane înrolate face hub-ul să scrie `KNOWN` în loc
+de `INTRUDER`. Se documentează ca limitare cu model de atac explicit; nu se
+rezolvă, pentru că anti-spoofing cere senzor de adâncime sau IR activ și e o
+lucrare separată, fără legătură cu optimizarea ARM. Atenuare existentă: chiar
+și alerta suprimată lasă un rând în jurnal.
+
+**Din profil nu recunoaște.** Comportament **corect**, nu defect. Trei cauze
+cumulate: `alignCrop` presupune ambii ochi vizibili și deformează decupajul la
+unghi mare; modelul e antrenat preponderent pe fețe aproape frontale; detectorul
+însuși slăbește dincolo de ±45-60°. Un sistem care ar ghici la profil ar accepta
+și străini.
+
+Această observație **validează arhitectura în trei etape** a Fazei 3: nu se
+rulează embedding pe fiecare cadru, se urmărește fața între cadre și se rulează
+o singură dată, pe cadrul cu scorul de calitate cel mai bun. O trecere de 2-3
+secunde produce 6-9 cadre; e nevoie de unul singur aproape frontal.
+
+### Metrica de selecție a cadrului, implementată și verificată
+
+`pose_from_landmarks()` și `frame_quality()` din `spike/face_live.py` sunt
+funcții de modul, importabile, construite ca să fie reutilizate direct de
+urmăritorul din Faza 3. Nu cer nici model în plus, nici inferență în plus —
+doar cele cinci puncte pe care detectorul le întoarce oricum.
+
+`pose_from_landmarks` întoarce deplasarea nasului față de mijlocul dintre ochi,
+**normalizată prin distanța interoculară** (fără normalizare, orice față
+depărtată ar fi declarată frontală), plus înclinarea liniei ochilor. Verificat
+pe geometrie construită:
+
+| Caz | Rotație | Înclinare |
+|---|---|---|
+| nas exact între ochi | 0.00 | 0.0° |
+| nas deplasat 20 px, ochi la 80 px | 0.25 | 0.0° |
+| cap înclinat 20°, nas centrat | 0.00 | 19.9° |
+| puncte degenerate | 1.00 (inutilizabil) | 0.0° |
+
+Separarea rotație/înclinare e esențială: `alignCrop` scoate înclinarea din
+ecuație, deci un cap înclinat e tratat corect, unul întors nu.
+
+`frame_quality` e **multiplicativ**, nu o medie, și asta e tot designul — un
+cadru care eșuează la un singur criteriu e inutilizabil, deci un termen aproape
+nul trebuie să scufunde rezultatul. Verificat:
+
+| Cadru | Scor |
+|---|---|
+| frontal, clar, față mare | 0.96 |
+| frontal, clar, față mică (60 px) | 0.52 |
+| **față mare și clară, din profil** | **0.17** |
+| față mare și frontală, mișcată | 0.24 |
+
+Cu o medie, cadrul din profil ar fi ieșit respectabil și ar fi fost ales ca cel
+mai bun cadru al trecerii — embedding-ul s-ar calcula exact pe cadrul care nu
+poate fi recunoscut.
+
+Scriptul raportează la final cosinusul mediu separat pentru cadrele acceptate și
+pentru cele respinse. Prăpastia dintre cele două **este** măsurătoarea care
+spune dacă selecția celui mai bun cadru își merită codul. Cifrele reale de la
+utilizatoare încă nu au fost raportate.
+
+### Avertisment permanent despre cifrele de pe laptop
+
+Timpii afișați de `face_live.py` sunt x86, cu fereastră de previzualizare
+deschisă, și **nu sunt baseline-ul lucrării**. Scriptul o spune și în docstring
+și în sumarul de la final. Baseline-ul se măsoară pe Raspberry Pi, fără
+previzualizare și fără scriere de fotografii, față de versiunea optimizată pe
+**același** Pi.
+
+## Baza științifică — model și cod sursă identificate (23 noiembrie 2026)
+
+Verificat în surse, nu din memorie.
+
+**Modelul din lucrarea de referință: ResNet-50 v1.5**, pe ImageNet, din suita
+MLPerf Inference v1.0.
+
+> Castelló, Barrachina, Dolz, Quintana-Ortí, San Juan — *High Performance and
+> Energy Efficient Inference for Deep Learning on ARM Processors*,
+> arXiv:2105.09187, mai 2021.
+
+Lucrarea-fundament pentru CONVGEMM evaluează **AlexNet, ResNet-50 și VGG16**:
+
+> San Juan, Castelló, Dolz, Alonso-Jordá, Quintana-Ortí — *High Performance and
+> Portable Convolution Operators for ARM-based Multicore Processors*,
+> arXiv:2005.06410, 2020.
+
+**Codul lor este public: PyDTNN**, github.com/hpca-uji/PyDTNN, **GPL v3.0**.
+Conține exact cele patru elemente din Faza 4: im2col pe blocuri integrat în
+GEMM prin rutinele de packing din BLIS, selecția parametrilor de cache,
+micro-kernele NEON, și fuziunea de straturi. Atenție la licență: cod copiat de
+acolo face codul derivat GPL. Inspirația din abordare, cu implementare proprie,
+nu obligă — și e mai valoroasă pentru o licență.
+
+Confirmare a stackului: ei folosesc Python + **Cython** + micro-kernele NEON,
+exact combinația din specificația acestui proiect.
+
+### Ce se transferă și ce nu
+
+| Element | La ei | Aici | Transferabil |
+|---|---|---|---|
+| Procesor | Carmel ARMv8.2 (Jetson AGX Xavier); Cortex-A57 (Jetson TX2) în lucrarea din 2020 | **Cortex-A72** (Pi 4) | metoda da, constantele nu |
+| Cache | al lor | L1d 32 KB, L2 1 MB partajat | `m_c`, `n_c`, `k_c` **se rederivă** |
+| Model | ResNet-50 v1.5, clasificator ImageNet | extractor de embedding de față | trunchiul de convoluții e același |
+| Tehnici | CONVGEMM, cache blocking, NEON, fuziune BN | identice | da, integral |
+
+Diferența de hardware nu e o slăbiciune, e **contribuția**: metoda se portează
+pe o altă microarhitectură ARM, cu altă ierarhie de memorie, și parametrii se
+rederivă.
+
+Neverificat încă, de nu afirmat în lucrare până atunci: dacă micro-kernelul lor
+folosește exact un bloc de registre 8×8. Valoarea corectă pentru A72 se derivă
+din numărul de registre NEON, nu se copiază.
+
+### Criteriu de alegere a modelului, decis tehnic
+
+Modelul trebuie să aibă **convoluții standard 3×3 și 1×1, BatchNorm și ReLU** —
+exact blocurile pe care lucrarea lor optimizează.
+
+**Se exclude familia MobileNet / MobileFaceNet**, deși pare alegerea evidentă
+pentru un dispozitiv mic: convoluțiile depthwise-separable nu se transformă în
+GEMM în același fel, sunt limitate de lățimea de bandă la memorie și nu au de
+unde să câștige din cache blocking sau din micro-kernel vectorizat. S-ar
+optimiza un model pe care optimizarea nu-l atinge, și s-ar pierde posibilitatea
+de a se sprijini pe lucrarea de referință.
+
+### Tiny-ResNet e o arhitectură, nu un model
+
+Clarificare făcută utilizatoarei: arhitectura e scheletul, modelul e scheletul
+plus **greutățile**. Un Tiny-ResNet inițializat aleator produce vectori de 128
+de numere care arată normal și nu înseamnă nimic — exact capcana observată la
+verificare, unde două imagini de zgomot pur au dat cosinus 0.78. De aici și
+necesitatea porții de detecție: nu e o optimizare, e ce garantează că intrarea
+e o față.
 
 ## Structura proiectului observată
 
@@ -931,24 +1302,30 @@ npm run web
 
 Decizii de arhitectură aprobate de utilizatoare (nu luate unilateral):
 `expo-router` pentru navigare, React Native Paper pentru interfață,
-`expo-secure-store` pe telefon și `localStorage` pe web pentru token.
-Stratul de cache pentru date de server a rămas o decizie deschisă.
+`expo-secure-store` pe telefon și `localStorage` pe web pentru token, și
+**TanStack Query pentru stratul de date de server** (D4, 23 noiembrie 2026 —
+vezi secțiunea „D4"). Nu mai există nicio decizie de arhitectură deschisă pe
+frontend.
 
 **Implementat**
 
 | Zonă | Fișiere | Conținut |
 |---|---|---|
 | Contract API | `frontend/src/api/client.ts`, `types.ts` | client HTTP tipizat, exclusiv transport; recuperarea token-ului este injectată, deci alegerea stocării nu atinge acest fișier |
+| Strat de date | `frontend/src/api/queryClient.ts` | un singur registru de chei, invalidare pe prefix, politică de reîncercare care nu reia un verdict al backendului, cache golit la deconectare |
 | Sesiune și roluri | `frontend/src/auth/` | `AuthContext`, `SessionGate` (redirect la login), `RoleGate` (un `APP_USER` nu vede butoane care răspund 403), `storage.ts` |
 | Autentificare | `frontend/app/login.tsx` | ecran de login pe baza `POST /api/auth/login` și `GET /api/auth/policy` |
-| Jurnal | `frontend/app/(tabs)/journal.tsx`, `frontend/app/event/[id].tsx`, `frontend/src/journal/` | listă paginată, bară de filtre, rând de eveniment, ecran de detaliu |
-| Persoane | `frontend/app/(tabs)/people.tsx`, `frontend/app/person/` | listă, detaliu, adăugare, editare rol și zone așteptate |
+| Jurnal | `frontend/app/(tabs)/journal.tsx`, `frontend/app/event/[id].tsx`, `frontend/src/journal/` | listă paginată prin `useInfiniteQuery`, bară de filtre, rând de eveniment, ecran de detaliu, ștergere cu invalidare pe prefix |
+| Persoane | `frontend/app/(tabs)/people.tsx`, `frontend/app/person/` | listă, detaliu, adăugare, editare rol și zone așteptate, cele trei mutații |
+| Camere | `frontend/app/(tabs)/cameras.tsx`, `frontend/app/camera/`, `frontend/src/cameras/` | listă cu numărul de persoane așteptate per zonă, înregistrare, editare, activare/dezactivare, ștergere cu blocajul vizibil înainte de apăsare, ultimele 5 evenimente ale camerei |
+| Retenția jurnalului | `frontend/app/cleanup/`, `frontend/src/journal/useCleanup.ts` | ștergere în masă cu **previzualizare numărată de server**, acordare separată pentru cazul care șterge tot jurnalul, raportarea fișierelor foto rămase pe disc |
 | Profil | `frontend/app/(tabs)/profile.tsx` | identitatea contului din `GET /api/auth/me` |
 
-**Rămâne**: ecranele de camere (CRUD complet), curățarea jurnalului din
-interfață, afișarea fotografiei de intrus (depinde de ruta `GET
-/api/logs/{id}/snapshot`, care se implementează în Faza 3) și înrolarea feței
-(depinde de spike-ul de validare a modelului).
+**Rămâne**: afișarea fotografiei de intrus (depinde de ruta `GET
+/api/logs/{id}/snapshot`, care se implementează în Faza 3), înrolarea feței
+(depinde de Etapa B a spike-ului și de o rută nouă de upload), build-ul APK, și
+filtrul pe nivel de acțiune în jurnal („toate alertele" dintr-o apăsare, care
+cere `status` repetabil în interogare, tradus în `IN (?,?,?)`).
 
 Adresa backendului este configurabilă, nu scrisă fix în cod:
 `EXPO_PUBLIC_API_URL` în `frontend/.env`, inlinată de Expo la build. Pe un
@@ -979,21 +1356,37 @@ schimbă doar această variabilă, nu codul.
   sesiunilor respective.
 - `README.md` conține momentan doar titlul proiectului.
 - Existența fișierelor în director nu înseamnă că sunt deja în Git; verifică `git status` și fă commit doar după ce ai exclus credențialele.
-- La 3 noiembrie 2026 există lucru necommitat: 8 fișiere modificate și 7
-  nou-apărute (`backend/tests/test_journal.py`, `backend/tests/test_people.py`,
-  ecranele de persoane și de eveniment, `RoleGate`, `SessionGate`). Commit-ul
-  îl face utilizatoarea.
+- Rădăcina `.gitignore` exclude, pe lângă credențiale: `.venv-ai/` (regula
+  `.venv/` **nu** o acoperă — potrivește un folder numit exact `.venv`, nu
+  orice nume care începe așa), `/spike/models/` (38 MB de greutăți
+  descărcabile oricând de `spike/download_models.py`) și `/spike/faces/`.
+  Ultima e cea serioasă: imaginile faciale sunt date biometrice personale, nu
+  se comit niciodată și există doar pe această mașină, pe durata
+  experimentului. E aceeași garanție pe care o face aplicația când aruncă
+  fotografia după calcularea embedding-ului, și exact ce descrie capitolul
+  GDPR.
+- La 23 noiembrie 2026, commit-ul `bbcd3b5` („Frontend and log updates") a
+  adus în Git jurnalul complet și ecranele de persoane. **După el există lucru
+  necommitat**: migrarea la TanStack Query (17 fișiere modificate, 2 șterse),
+  ecranele de camere (7 fișiere noi), cele 8 teste noi de camere, și folderul
+  `spike/`. Commit-ul îl face utilizatoarea.
 
 ## Stadiul pe faze
 
 | Fază | Stare | Detalii |
 |---|---|---|
-| 1. Backend și DB | Funcțional și securizat | FastAPI pe straturi, JWT + bcrypt, RBAC aplicat prin dependențe, izolare multi-tenant din token, entitate `cameras` cu permisiuni validate, clasificare fail-loud cu prag și cache de whitelist, jurnal paginat cu ștergere în masă și invariant de coerență, migrări versionate (schema 4). API `Edge AI Surveillance API` 0.5.0, 21 de rute, **105 teste automate, toate trec**. **Rămâne de validat pe Raspberry Pi** (restart, offline, wheel-uri ARM64). |
-| 2. Frontend Expo | Avansat | `expo-router` + React Native Paper + temă Material 3, client HTTP tipizat, stocare token (SecureStore pe telefon, localStorage pe web), gărzi de sesiune și de rol. Ecrane gata: autentificare, jurnal cu filtre și paginare, detaliu eveniment, persoane (listă, detaliu, adăugare, editare rol și zone), profil. Rulează pe iOS, Android și browser din același cod. Rămân: ecranele de camere, curățarea jurnalului din interfață, afișarea fotografiei de intrus și înrolarea feței. |
-| 3. AI și hardware | Neîncepută | Nu există încă pipeline OpenCV/Tiny-ResNet, GPIO sau baseline măsurat. Contractul de detecție și baseline-ul de potrivire (`matching.py`) există deja, deci bucla de cadre are unde să se conecteze. Include deciziile D1 (Tailscale/WireGuard) și D2 (fotografie doar pentru persoană neidentificată), calibrarea pragului, buzzer-ul pe GPIO, modulul RTC, și agregarea detecțiilor consecutive într-un singur eveniment. |
-| 4. Optimizări C/C++ | Neîncepută | Nu există încă extensie Cython/C++, IM2COL pe blocuri, cache blocking, NEON sau layer fusion. |
+| 1. Backend și DB | Funcțional și securizat | FastAPI pe straturi, JWT + bcrypt, RBAC aplicat prin dependențe, izolare multi-tenant din token, entitate `cameras` cu permisiuni validate, clasificare fail-loud cu prag și cache de whitelist, jurnal paginat cu ștergere în masă și invariant de coerență, migrări versionate (**schema 5**). **Nicio rută nu mai întoarce rândul brut din repository** (reparat 24 noiembrie 2026). **Retenția fotografiilor implementată și aplicată de un măturător (D5)**, cu gardă de cale. API `Edge AI Surveillance API`, 22 de rute, **130 teste automate, toate trec**. **Rămâne de validat pe Raspberry Pi** (restart, offline, wheel-uri ARM64). |
+| 2. Frontend Expo | Aproape complet | `expo-router` + React Native Paper + temă Material 3, client HTTP tipizat, **TanStack Query ca strat de date (D4)**, stocare token (SecureStore pe telefon, localStorage pe web), gărzi de sesiune și de rol aplicate atât în rută cât și în ecran. Ecrane gata: autentificare, jurnal cu filtre și paginare, detaliu eveniment, persoane (listă, detaliu, adăugare, editare rol și zone), **camere (CRUD complet)**, **retenția jurnalului cu previzualizare**, profil. Rulează pe iOS, Android și browser din același cod. Rămân doar lucruri care depind de Faza 3: afișarea fotografiei de intrus și înrolarea feței. Plus build-ul APK și filtrul pe nivel de acțiune. |
+| 3. AI și hardware | Începută — spike Etapa A validat pe laptop | **Lanțul detecție -> aliniere 112×112×3 -> embedding -> cosinus funcționează**, verificat pe laptop cu YuNet + SFace în `.venv-ai`; utilizatoarea a confirmat separarea între fața proprie și altă persoană. Metrica de selecție a cadrului (`pose_from_landmarks`, `frame_quality`) e implementată și verificată pe geometrie construită, gata de reutilizat de urmăritor. Nu există încă: Tiny-ResNet/PyTorch (Etapa B), buclă de captură continuă, GPIO, baseline măsurat pe Pi. Include deciziile D1 (Tailscale/WireGuard) și D2 (fotografie doar pentru persoană neidentificată), calibrarea pragului, buzzer-ul pe GPIO, modulul RTC, și agregarea detecțiilor consecutive într-un singur eveniment. |
+| 4. Optimizări C/C++ | Neîncepută | Nu există încă extensie Cython/C++, IM2COL pe blocuri, cache blocking, NEON sau layer fusion. Baza științifică e însă identificată precis, inclusiv codul sursă al autorilor (PyDTNN, GPL v3) — vezi secțiunea „Baza științifică". |
 
 ## Lipsuri cunoscute în Faza 1
+
+> Această secțiune acoperă doar Faza 1. Registrul complet al punctelor deschise
+> pe tot proiectul — decizii care așteaptă utilizatoarea, măsurători lipsă și
+> limitări acceptate — este secțiunea „Puncte deschise". Punctele 1, 2, 3, 4, 5
+> și 6 de mai jos apar acolo ca C6, A3, B3, C7, C4 și C8; la actualizare se
+> modifică ambele locuri.
 
 Rezolvate: autentificarea, aplicarea RBAC, `response_model` (scurgerea
 `embedding`), paginarea jurnalului, CORS restrâns, semantica `UserUpdate`
@@ -1014,7 +1407,7 @@ dependențelor:
    embedding-urile vechi de cele curente. `find_best_match` ignoră deja
    vectorii de dimensiune incompatibilă, dar nu poate deosebi două modele cu
    aceeași dimensiune. Formatul JSON text forțează și o parsare per rând la
-   încărcarea cache-ului, ceea ce contează la 2 GB.
+   încărcarea cache-ului, ceea ce contează pe o placă cu memorie constrânsă.
 3. **Pragul de similaritate nu este calibrat.** Valoarea implicită 0.5 este un
    punct de pornire, nu o valoare de securitate. Calibrarea cu FAR/FRR
    raportate este o cerință a Fazei 3.
@@ -1095,47 +1488,595 @@ ID-uri de operații stabile, retry cu backoff, idempotency, politică explicită
 de conflicte), niciodată pe calea de decizie — dar ar contrazice obiectivul
 declarat al lucrării.
 
+## Puncte deschise — stare la 23 noiembrie 2026
+
+Separate în trei categorii, pentru că nu se rezolvă la fel.
+
+### A. Decizii care așteaptă utilizatoarea
+
+| # | Decizie | De ce blochează | Când trebuie luată |
+|---|---|---|---|
+| ~~A1~~ | **DECIS (24 noiembrie 2026): greutăți preantrenate, fără antrenare proprie.** Se modifică exclusiv partea de inferență. Contribuția e optimizarea de nivel jos, nu antrenarea — ceea ce e consecvent cu lucrarea de referință, care e despre CONVGEMM și micro-kernele. Rămâne de ales modelul concret din familia ResNet cu convoluții standard (ArcFace / IResNet din InsightFace e candidatul), dar direcția nu mai e deschisă | — | închis |
+| A2 | **Un șablon per persoană sau mai multe** (3-5 vectori din unghiuri diferite, potrivire pe maxim) | Reduce respingerile false observate la profil; crește ușor FAR; schimbă coloana `embedding` și `matching.py` | Faza 3. Dacă se face, se combină cu A3 într-o singură migrare |
+| A4 | **Perioada de retenție pentru fotografia unei persoane identificate: 24 de ore sau 7 zile** (decizia D5) | Nu blochează cod — e deja variabilă de mediu `SNAPSHOT_RETENTION_HOURS_IDENTIFIED`, implicit 24. Blochează ce se scrie în lucrare și în informarea persoanei vizate | Înainte de instalarea pe Pi |
+| A5 | **Checkpoint-ul exact ArcFace / IResNet** | Baseline-ul de pe Pi trebuie măsurat cu exact modelul reimplementat în C++; schimbarea la jumătate invalidează toate măsurătorile | Înainte de Etapa B |
+| A3 | **`embedding_dim` și `model_version`** pe persoană | Obligatoriu înainte de Faza 4: trebuie distinși vectorii produși de PyTorch de cei produși de nucleul NEON. `find_best_match` ignoră deja dimensiunile incompatibile, dar nu poate deosebi două modele cu aceeași dimensiune | Înainte de Faza 3 |
+| A4 | **Vederea pe timp de noapte** | O cameră normală nu vede noaptea; NoIR + iluminator IR degradează acuratețea, modelul fiind antrenat pe lumină vizibilă | **Înainte de a comanda camera** |
+| A5 | **Amplasarea fizică a camerei** | La 3-4 m o față are 60-100 px, sub cei 112 px pe care modelul îi cere. Se rezolvă prin montare mai aproape de punctul de trecere sau lentilă cu unghi mai îngust | Înainte de a comanda hardware |
+| A6 | **Cât cod se preia din PyDTNN** | GPL v3: cod copiat face codul derivat GPL. Inspirația din abordare nu obligă | Începutul Fazei 4 |
+
+### B. Măsurători care lipsesc
+
+| # | Ce | De ce contează |
+|---|---|---|
+| B1 | **Prăpastia dintre cosinusul cadrelor acceptate și al celor respinse**, din sumarul `face_live.py` | Spune dacă selecția celui mai bun cadru își merită codul. Fără prăpastie, proxy-ul geometric nu prezice recunoașterea și trebuie înlocuit. Scriptul o raportează; cifrele încă nu au fost rulate |
+| B2 | **Cel mai mic cosinus obținut fiind tot aceeași persoană** | E riscul de respingere falsă — persoana cunoscută declarată intrus |
+| B3 | **Pragul calibrat cu FAR/FRR raportate** | 0.5 în backend și 0.363 al SFace sunt puncte de pornire, nu valori de securitate |
+| B4 | **Baseline pe Raspberry Pi**: RAM, latență per etapă, FPS, throttling termic | Fără el Faza 4 nu are cu ce să se compare. Se măsoară **fără** previzualizare și **fără** scriere de fotografii |
+| B5 | **`m_c`, `n_c`, `k_c` pentru Cortex-A72** (L1d 32 KB, L2 1 MB) | Constantele autorilor sunt pentru Carmel și A57; se rederivă, nu se copiază |
+| B6 | **Blocul de registre al micro-kernelului lor** (dacă e 8×8) | Neverificat în text; valoarea pentru A72 se derivă din numărul de registre NEON |
+
+### C. Limitări acceptate, de documentat în lucrare
+
+| # | Limitare | Model de atac / impact |
+|---|---|---|
+| C1 | **Fără detecție de viață** | O fotografie a unei persoane înrolate face hub-ul să scrie `KNOWN` în loc de `INTRUDER` — alerta e suprimată. Mitigarea ar cere senzor de adâncime sau IR activ, în afara scopului. Atenuare: rândul de jurnal rămâne |
+| C2 | **Recunoaștere doar aproape frontală** | Refuzul la profil e corect, nu defect. Compensat arhitectural prin selecția celui mai bun cadru dintr-o trecere |
+| C3 | **Blur de mișcare în lumină slabă** | Produce un vector fără sens, fără nicio eroare detectabilă din cod. Se rezolvă prin expunere limitată și lumină, nu prin optimizare |
+| C4 | **`/api/detection/evaluate` cere rol ADMIN**, adică identitate de om | Un nod de cameră separat are nevoie de token de dispozitiv, revocabil independent |
+| ~~C5~~ | **REPARAT (24 noiembrie 2026).** Ruta de simulare întorcea rândul brut. Reparând-o s-a găsit **a doua scurgere de aceeași natură**: `POST /api/logs/` nu avea nici el `response_model`. Ambele trec acum prin `LogEntity.from_row`, care elimină `snapshot_path` și derivă `has_snapshot`. `DELETE /api/logs/` a primit `PurgeResult` tipizat. Patru teste noi afirmă că **câmpul e absent**, nu că valoarea e nulă — o garanție care ține doar cât timp o coloană e goală nu e o garanție | închis |
+| C6 | **`HTTPException` în straturile service** pentru utilizatori, camere și jurnal | `DetectionService` e deja transport-agnostic; celelalte nu, deci nu sunt apelabile curat din bucla de pe Pi |
+| C7 | **Retenția are acum mecanism ȘI interfață, dar nu automatizare** | `DELETE /api/logs/?before=...` există, iar ecranul `/cleanup` (24 noiembrie 2026) o expune cu previzualizare numărată de server. Rămâne: nimic nu o apelează periodic, `GET /api/logs/{id}/snapshot` nu există, și **ștergerea rândului nu șterge JPEG-ul** — răspunsul raportează câte rânduri șterse aveau fotografie exact ca să nu se descopere mai târziu |
+| C8 | **Nimic nu e validat pe Raspberry Pi** | Persistență după restart, funcționare fără internet, wheel-uri ARM64 |
+
 ## Următorii pași recomandați
 
-Ordinea respectă dependențele reale, nu preferințele. Autentificarea + RBAC,
-`response_model`, paginarea, entitatea `cameras` cu permisiuni validate și
-endpointul de detecție fail-loud sunt **implementate** — vezi secțiunile
-„Autentificare, RBAC și izolare multi-tenant" și „Clasificarea detecției".
-Primul ADMIN este creat, iar camera implicită `cam_entrance` există.
+Ordinea respectă dependențele reale, nu preferințele. Punctele 1 și 2 din
+versiunea anterioară (ecranul de retenție și repararea C5) sunt **făcute**.
 
-1. **Restul ecranelor Expo**: camere (CRUD complet) și curățarea jurnalului din
-   interfață. Jurnalul cu paginare și filtre, ecranul de detaliu al unui
-   eveniment, persoanele monitorizate (listă, detaliu, editare rol și zone) și
-   gărzile de rol sunt **implementate**. Decizie încă deschisă: stratul de
-   cache pentru date de server (bibliotecă sau cod scris de mână).
-3. **Spike de validare a modelului pe laptop**, înainte de a cumpăra hardware:
-   detecție față, normalizare 112×112×3, embedding, și verificarea pe 20-30 de
-   fotografii că similaritatea cosinus separă corect „aceeași persoană" de
-   „persoane diferite". Este riscul cel mai mare din tot planul: dacă modelul
-   nu produce vectori discriminativi, pragul nu se poate calibra și Faza 4 ar
-   optimiza un model care nu funcționează.
-4. **Înrolarea feței**, care depinde de spike: cere o rută nouă de upload de
-   imagine în backend (astăzi `POST /api/whitelist/` primește vectorul direct),
-   apoi ecranul.
-5. **`embedding_dim` și `model_version`** pe persoană, înainte de Faza 3.
-6. **Excepții de domeniu în loc de `HTTPException`** în serviciile pentru
-   utilizatori, camere și jurnal, ca întregul strat service să fie apelabil din
-   bucla Edge AI. `DetectionService` respectă deja această regulă.
-7. **Validare pe Raspberry Pi**: persistență după restart, funcționare fără
-   internet, `ACCESS_CONTROL_JWT_SECRET` setat ca variabilă de mediu a
-   serviciului.
-8. **Abia apoi** pipeline-ul AI de bază: captura OpenCV, normalizarea
-   112×112×3, inferența Tiny-ResNet, conectarea la
-   `DetectionService.evaluate()` și comanda buzzer-ului prin GPIO.
-   Măsurătorile de referință (RAM, latență per cadru, FPS) se colectează
-   ÎNAINTE de orice optimizare C/C++ și ÎNAINTE de activarea scrierii de
-   fotografii. Fără aceste cifre, Faza 4 nu are cu ce să se compare.
-9. **Agregarea detecțiilor**: cineva care stă 30 de secunde în cadru la 10 FPS
-   produce 300 de detecții identice. Fără grupare pe identitate și cameră,
-   jurnalul devine inutilizabil și notificările devin zgomot. Muncă nouă în
-   stratul service, apărută odată cu D3.
-10. **Calibrarea pragului** cu FAR/FRR raportate, ca parte din Faza 3.
+1. **Etapa B a spike-ului**, deblocată de decizia A1: model din familia ResNet
+   cu greutăți preantrenate (ArcFace / IResNet), convoluții standard 3×3,
+   încărcat în PyTorch; cronometrare pe etape; și **salvarea vectorilor de
+   referință în fișier**. Fără ei, Faza 4 nu are cu ce demonstra echivalența
+   numerică a nucleului C++/NEON, iar „e de 6 ori mai rapid" nu valorează
+   nimic dacă rezultatul diferă.
+2. **A3** (`embedding_dim`, `model_version`), combinat cu A2 dacă se aprobă.
+3. **Înrolarea feței**: rută nouă de upload de imagine în backend (astăzi
+   `POST /api/whitelist/` primește vectorul direct), apoi ecranul.
+4. **C6**: excepții de domeniu în loc de `HTTPException`, ca întregul strat
+   service să fie apelabil din bucla Edge AI.
+5. **Setup Raspberry Pi și validarea C8**: persistență după restart, offline,
+   `ACCESS_CONTROL_JWT_SECRET` ca variabilă de mediu a serviciului.
+6. **Pipeline-ul AI complet pe Pi**, în trei etape: poartă de mișcare (diferență
+   de cadre pe imagine redusă la gri, 2-5 ms, rulează la rata completă) ->
+   detecție de față doar pe cadrele cu mișcare -> embedding doar pe cadrul cu
+   `frame_quality` maxim per persoană urmărită. Etapa 3 rezolvă din design
+   problema celor 300 de detecții identice: o persoană = o urmărire = un
+   eveniment.
+7. **Baseline-ul B4**, înainte de orice linie de C/C++.
+8. **Calibrarea pragului B3** cu FAR/FRR raportate.
+9. **Faza 4**, în ordinea din specificație: punte Cython -> port C++ naiv cu
+   echivalență dovedită -> IM2COL pe blocuri -> cache blocking (B5) ->
+   micro-kernel NEON (B6) -> fuziune BN+ReLU -> campanie de măsurători.
 
 Regulă de întreținere: acest document se actualizează după fiecare etapă.
 Este singura apărare împotriva pierderii contextului între sesiuni de lucru
 cu unelte diferite.
+
+---
+
+## Sesiune 30 noiembrie 2026 — Raspberry Pi cumpărat și configurat
+
+Placa a sosit mai repede decât o cere planul (lucrul curent e în Faza 2), dar
+setarea ei nu depinde de nimic din cod, deci s-a făcut acum. C8 nu mai e blocat
+de lipsa hardware-ului.
+
+### Ce s-a făcut
+
+Raspberry Pi OS **Lite 64-bit** (Debian Trixie) scris pe card de 32 GB cu
+Raspberry Pi Imager, cu WiFi și SSH preconfigurate din *Edit Settings*.
+Hostname `pi-hub-001`, utilizator `pi`. Acces **headless**: nici monitor, nici
+tastatură, nici cablu către laptop — doar `ssh pi@pi-hub-001.local` prin
+routerul propriu. `Raspberry Pi Connect` lăsat dezactivat intenționat (serviciu
+de acces prin cloud-ul Raspberry Pi, contrar premisei zero-cloud, plus proces
+în fundal care consumă RAM).
+
+Varianta Lite, nu Desktop: interfața grafică ar consuma 400-500 MB RAM pentru
+nimeni, iar procesele ei de fundal ar polua măsurătorile de latență.
+
+### Specificațiile reale ale plăcii
+
+Citite de pe placă, nu din fișa tehnică:
+
+| Element | Valoare | Sursă |
+|---|---|---|
+| Placă | Raspberry Pi 4 Model B **rev 1.2** | cod de revizie `c03112` |
+| Memorie | **4 GB** | nibble-ul `c`; `free -h` = `3.7Gi` |
+| SoC | BCM2711, 4 × Cortex-A72 @ 1.5 GHz | `/proc/cpuinfo` |
+| Producător | Sony UK | nibble de producător `0` |
+
+Cum se decodează codul de revizie pentru Pi 4 B: prima literă e memoria
+(`a` = 1 GB, `b` = 2 GB, `c` = 4 GB, `d` = 8 GB), ultima cifră e revizia
+hardware (`1` = rev 1.1, `2` = rev 1.2 ș.a.m.d.). Rev 1.2 e relevant: defectul
+de proiectare al portului USB-C din primul lot (rev 1.1 nu recunoaște cabluri
+e-marked) **nu** afectează această placă.
+
+### Măsurători de pornire
+
+```
+vcgencmd get_throttled   -> 0x0   (înainte)
+stress-ng --cpu 4 --timeout 120s
+vcgencmd get_throttled   -> 0x0   (după)
+vcgencmd measure_temp    -> 74.0'C
+```
+
+Două concluzii:
+
+1. **Alimentarea e suficientă cu încărcătorul existent.** `0x0` înainte și
+   după înseamnă zero undervoltage sub sarcină reală; sursa oficială de 15 W nu
+   a fost necesară. Se reverifică după conectarea camerei USB (+200-500 mA).
+2. **Răcirea activă e obligatorie.** 74 °C după doar două minute, pe placă
+   goală, cu praguri de throttling la 80 °C (soft) și 85 °C (hard). Două minute
+   nu e nici măcar regim termic stabilizat. La inferență continuă placa va intra
+   sigur în throttling, iar atunci frecvența scade silențios — fără eroare, fără
+   mesaj în jurnal — și baseline-ul nu mai e comparabil cu versiunea optimizată.
+   Devine punctul B7 în registrul de măsurători.
+
+### Decizie: măsurătorile rulează pe 4 GB nativ
+
+Varianta de a limita artificial memoria la 2 GB prin `total_mem=2048` a fost
+evaluată și **respinsă ca configurație de lucru**. Motive:
+
+- Trei din patru optimizări ale Fazei 4 nu depind de cantitatea de RAM: cache
+  blocking depinde de L1/L2, micro-kernelul de registrele NEON, fuziunea de
+  traficul între nivelele de cache.
+- La 2 GB cu PyTorch încărcat apare risc de paginare pe cardul microSD, exact
+  în baseline, ceea ce ar polua măsurătoarea de referință.
+- Metrica de memorie corectă e **peak RSS măsurat**, nu absența unui OOM, și se
+  măsoară identic la orice cantitate de RAM.
+
+În lucrare platforma se declară ca **4 GB**; nu se mai scrie 2 GB nicăieri.
+Experimentul de control la 2 GB se face **o singură dată, la finalul Fazei 4**
+(punctul B8), ca afirmația „rulează și pe varianta de 2 GB" să fie un rezultat
+măsurat și nu o deducție.
+
+### Corecție de argumentație: OOM-ul nu era un argument valid
+
+Până acum documentul susținea că IM2COL pe blocuri previne un OOM pe Pi.
+Afirmația nu se susține la dimensiunile acestui proiect. Pentru intrare
+112×112×3 și batch 1, cel mai mare strat dă
+`(3·3·64) × (112·112) × 4 B ≈ 28.9 MB`. Lucrarea de referință raportează
+presiune de memorie pentru ResNet-50 la 224×224 cu batch-uri mari, unde
+matricea ajunge la sute de MB per strat.
+
+Argumentul de memorie corect, și mai puternic fiindcă e cuantificabil:
+**eliminarea runtime-ului Python + PyTorch**, care ocupă singur 400-700 MB RSS,
+înlocuit cu un motor C++ de ordinul a 20-50 MB. Se raportează ca reducere
+măsurată de amprentă. Corecția a fost propagată în
+`docs/08-optimizare-faza4.md`.
+
+### Obiecția „nu are sens fără GPU"
+
+Ridicată la facultate. Răspunsul, de pus în capitolul de motivație:
+
+Pi 4 **are** un GPU — VideoCore VI la 500 MHz — dar nu e utilizabil pentru
+inferență: nu există backend pentru el în niciun framework de deep learning
+(CUDA și cuDNN sunt NVIDIA, OpenCL pe VideoCore e un proiect comunitar
+incomplet), memoria e partajată cu CPU-ul pe o magistrală LPDDR4 de ~6.4 GB/s,
+iar pentru batch 1 overhead-ul de lansare a kernel-ului domină timpul de calcul.
+
+Aritmetica decisivă: 4 × Cortex-A72 cu FMLA NEON pe 4 × fp32 dau
+`8 FLOP/ciclu × 1.5 GHz × 4 = 48 GFLOPS` vârf teoretic, adică **același ordin
+de mărime cu GPU-ul plăcii**, dar cu stivă software existentă. Pe Pi 4,
+inferența CPU+NEON bate practic GPU-ul pentru rețele mici.
+
+Deci absența unui accelerator utilizabil nu invalidează lucrarea — e **premisa**
+ei, și e reprezentativă pentru clasa dispozitivelor edge comerciale (camere de
+supraveghere, controlere industriale, terminale de acces), toate pe ARM
+Cortex-A cu NEON. Aceleași tehnici stau în ARM Compute Library, XNNPACK,
+oneDNN și ggml/llama.cpp.
+
+Pentru întrebarea „de ce nu un Coral TPU / NPU": accelerator cu funcție fixă,
+impune cuantizare int8, și nu permite studierea optimizărilor la nivel de
+kernel. Scopul lucrării e să arate **cum** se obține performanța.
+
+### Extensie de metodologie: regimul termic ca rezultat
+
+Optimizările reduc numărul de accese la DRAM, iar un acces la DRAM costă cu
+două ordine de mărime mai multă energie decât o operație în registru. Deci
+motorul C++ va fi nu doar mai rapid, ci **mai rece la același FPS**. Se adaugă
+două scenarii de raportare: la saturație (FPS, temperatură stabilizată, timp
+până la throttling) și la FPS fix (nuclee necesare, utilizare CPU, temperatură,
+energie per inferență).
+
+Scenariul la FPS fix e cel relevant pentru un dispozitiv care stă 24/7 într-o
+casetă neventilată, și e o contribuție proprie: lucrarea de referință
+raportează performanță aritmetică, nu comportament termic pe platformă
+constrânsă. Măsurarea energiei cere un wattmetru USB-C în linie (~50 lei,
+punctul B9).
+
+### Operarea plăcii
+
+Nu se scoate niciodată direct din priză — `sudo poweroff`, se așteaptă până
+LED-ul verde nu mai clipește, abia apoi se deconectează. Pi-ul nu are buton de
+pornire: se pornește băgând alimentatorul. Consum 2-3 W inactiv, 6-7 W la
+inferență pe 4 nuclee, adică 5-7 lei/lună la 24/7.
+
+Două măsuri de igienă operațională:
+
+1. **Imagine de rezervă a cardului** după ce configurarea e completă (Win32
+   Disk Imager, opțiunea *Read*). Cardurile microSD mor din scrieri repetate;
+   fără imagine, o defecțiune costă o zi de reinstalare.
+2. **Nicio scriere de log în bucla de inferență.** La 24/7, un fișier de log
+   scris per cadru omoară cardul în câteva săptămâni. Jurnalul merge în SQLite,
+   pe disc se scriu doar erori; pentru debug, `log2ram`.
+
+### Lista de cumpărături rămasă
+
+Reconfirmat de utilizatoare pe 30 noiembrie 2026: **decizia D3 rămâne în
+vigoare.** Nu se face încuietoare. Produsul este lanțul cameră -> inferență
+locală -> jurnal -> notificare, cu buzzer pe GPIO ca actuator fizic. Dacă
+proiectul e gata înainte de termen, încuietoarea poate fi adăugată ca extensie
+opțională — dar nu intră în planul de lucru și nu se cumpără nimic pentru ea.
+
+Obligatoriu acum: **răcire activă cu ventilator** (carcasă tip Armor sau ICE
+Tower), 40-70 lei — condiție de validitate pentru B4 și B7. Este singura piesă
+care blochează ceva.
+
+Pentru Faza 3:
+
+| Piesă | Preț aprox. | Stare |
+|---|---|---|
+| Buzzer activ 5 V + tranzistor NPN (BC547/2N2222) + rezistență 1 kΩ | 10-15 lei | actuatorul din D3 |
+| LED + rezistență 220 Ω + breadboard mic | 10-15 lei | primul test de GPIO se face pe LED |
+| Fire jumper mamă-mamă, set 40 buc | 8-12 lei | — |
+| Modul RTC DS3231 | 15-25 lei | mai important după D3: jurnalul cu timestamp e singurul produs al sistemului |
+| Cameră | 110-250 lei | **blocat de A4 și A5** — nu se comandă încă |
+
+Camera nu se comandă până nu sunt luate deciziile A4 (vedere pe timp de noapte)
+și A5 (amplasare fizică; la 3-4 m o față are 60-100 px, sub cei 112 px pe care
+modelul îi cere). Preferința tehnică consemnată la D3 este **modulul CSI
+oficial**, nu o cameră USB: CSI trece prin ISP-ul hardware și dă pixeli gata de
+folosit, în timp ce o cameră USB cu MJPEG cere decodare JPEG pe CPU la fiecare
+cadru — cost care s-ar amesteca exact în măsurătoarea de inferență.
+
+Opțional: wattmetru USB-C în linie (~50 lei) pentru punctul B9.
+
+**Nu se cumpără:** yală electromagnetică, alimentator de 12 V, modul releu
+pentru încuietoare (eliminate prin D3, împreună cu riscul electric asociat);
+micro-HDMI, tastatură, mouse (se lucrează headless); senzor DHT11 (nu e în
+arhitectură); **a doua cameră fizică** — pentru demonstrația multi-cameră se
+folosește telefonul ca sursă RTSP, al doilea `camera_id`, cost zero, și
+demonstrează mai bine că pipeline-ul e hardware-agnostic.
+
+### Regula electrică pentru buzzer
+
+Fără încuietoare dispare circuitul de 12 V, deci și clasa de riscuri asociată.
+Rămâne o singură precauție: **un pin GPIO dă maxim ~16 mA, iar toți pinii
+împreună ~50 mA.** Un buzzer activ trage mai mult, deci nu se leagă direct pe
+pin — se comandă prin tranzistor NPN cu rezistență de bază de 1 kΩ, alimentat
+din linia de 5 V a plăcii.
+
+Primul cod de GPIO se testează pe LED, nu pe buzzer: un bug în logica de pini
+cu un LED înseamnă un LED care nu se aprinde, același bug cu sarcină legată
+direct pe pin poate însemna pin ars.
+
+### Decizie A7: fără vedere pe timp de noapte (30 noiembrie 2026)
+
+Utilizatoarea a decis: **nu se face vedere pe timp de noapte.** Nu se cumpără
+cameră NoIR, nu se montează iluminator IR. Alternativa respinsă implicit era
+NoIR + IR activ, care vede în întuneric dar degradează acuratețea, modelul
+fiind antrenat pe lumină vizibilă.
+
+Camera cumpărată: **Logitech C270**, 89,99 lei pe eMAG. Criteriile care au
+decis-o, în ordine: UVC (merge identic pe Windows pentru dezvoltare și pe Linux
+pe Pi), **YUYV necomprimat la 640×480/30 fps** (fără decodare JPEG pe CPU, deci
+captura nu contaminează măsurătoarea de inferență), focus fix (autofocus-ul
+introduce variație de latență și cadre neclare exact la trecere), și controale
+de expunere în V4L2. Modelele mai scumpe din aceeași gamă (Brio 100/105, C920)
+sunt **mai slabe pentru acest proiect**, nu mai bune: au autofocus, iar
+rezoluția mai mare nu aduce nimic când modelul cere o față de 112×112 px.
+
+Revizuire a unei preferințe anterioare: documentul consemna modulul CSI
+oficial ca preferat, motivat prin costul decodării JPEG al camerelor USB.
+Motivarea era corectă, dar **obiecția dispare dacă se forțează YUYV la
+640×480** — nu mai există JPEG de decodat. Iar argumentul decisiv e
+arhitectural: Pi 4 are un singur port CSI, iar arhitectura e multi-cameră, deci
+cel puțin o cameră USB e inevitabilă. Combinația de lucru: C270 ca `camera_id`
+principal, telefonul ca sursă RTSP pentru al doilea — cost zero și demonstrează
+că pipeline-ul e hardware-agnostic.
+
+#### Consecința care trebuie tratată, nu doar documentată
+
+A7 creează o **gaură de tăcere**, nu doar o limitare de performanță. Pe
+întuneric camera dă cadre aproape negre, detectorul nu găsește nicio față, deci
+nu se scrie niciun eveniment. Sistemul nu poate deosebi „nu e nimeni" de „nu
+văd nimic" — iar tăcerea e exact ce principiul *fail-loud* din D3 interzice.
+Fără încuietoare, singurul produs al sistemului e jurnalul plus notificarea,
+deci o fereastră nocturnă în care nu se produce nimic e un gol în chiar
+funcția pentru care există sistemul.
+
+Mitigarea recomandată, ieftină și fără hardware nou: o **gardă de luminanță**
+pe cadrul capturat. Media canalului de gri sub un prag calibrat -> se emite un
+eveniment `DEGRADED` și o notificare de tipul „camera nu vede", exact ca
+alertele de defect existente. Costă câteva zeci de linii în poarta de mișcare,
+păstrează principiul fail-loud intact, și transformă o limitare ascunsă într-o
+stare declarată. Intră în Faza 3, în aceeași buclă cu poarta de mișcare.
+Înregistrată ca C11.
+
+#### Defect de documentație găsit
+
+Secțiunea „Puncte deschise — stare la 23 noiembrie 2026" din acest jurnal are
+**identificatori duplicați**: A4 și A5 apar fiecare de două ori (A4 = retenția
+fotografiei și A4 = vederea pe timp de noapte; A5 = checkpoint-ul ArcFace și
+A5 = amplasarea camerei). Identificatorii trebuie să fie stabili, ca să poată
+fi citați din lucrare, deci coliziunea le făcea necitabile.
+
+Rezolvat în `docs/10-puncte-deschise.md`, care e referința canonică: vederea pe
+timp de noapte a primit **A7** (acum închis), amplasarea camerei a primit
+**A8** (încă deschis), iar preluarea de cod din PyDTNN a primit **A6**, care
+lipsea din `docs/`. Tabelul din jurnal nu se rescrie — jurnalul e cronologic
+și păstrează ce s-a scris atunci; pentru ids se citește `docs/`.
+
+
+---
+
+## Sesiune 30 noiembrie 2026 (continuare) — cele patru goluri de frontend
+
+Inventar făcut pe repo, nu din memorie: ecranele Fazei 2 erau practic toate
+scrise, iar ce rămânea nu erau „mai multe ecrane", ci patru goluri — trei
+dintre ele defecte latente care apar abia pe telefon sau pe Pi, niciodată pe
+laptop. Toate reparate, **144 de teste backend trec** (de la 130), `tsc` curat,
+bundle-ul web se construiește.
+
+### 1. Ruta de imagine și afișarea ei
+
+`GET /api/logs/{doc_id}/snapshot` nu exista, deși frontendul consuma deja
+`has_snapshot` ca indicator. Acum singura cale pe care o față iese din hub.
+
+**Nu are regulă proprie de acces** — refolosește verificarea evenimentului.
+Consecința e exact politica dorită, fără a o scrie de două ori: un rând
+`INTRUDER` nu poartă `user_id`, iar un `APP_USER` e restrâns la rânduri cu
+propriul id, deci fotografia unui necunoscut e ADMIN-only automat. Ce poate
+citi un `APP_USER` e propria față, adică accesul la care persoana vizată are
+oricum dreptul.
+
+Patru gărzi, fiecare pentru alt mod de a greși:
+
+- **Accesul se verifică înaintea atingerii discului.** Invers, timpul de
+  răspuns ar diferi între „nu există" și „nu e al tău" — oracol de existență
+  pentru id-urile altui hub.
+- **Garda de cale**, aceeași funcție pe care o folosea măturătorul.
+  `snapshot_path` ajunge în baza de date ca șir prin HTTP, deci fără ea ruta e
+  un **cititor de fișiere arbitrare** pornit din corpul unei cereri — imaginea
+  în oglindă a riscului de ștergere reparat la D5. Ambele stau acum în același
+  modul: scrise separat, una ar fi reparată și cealaltă uitată.
+- **Listă albă de formate.** Containerea nu e suficientă: baza de date sau un
+  log căzute în directorul de capturi ar fi altfel citibile printr-o rută de
+  imagine.
+- **`Cache-Control: no-store`.** O față rămasă în cache-ul de disc al
+  browserului supraviețuiește termenului promis, iar pe un laptop partajat ar
+  fi vizibilă următorului cont. Retenția ar fi respectată pe hub și falsă pe
+  dispozitivul care a afișat imaginea.
+
+`Content-Disposition` poartă id-ul evenimentului, nu numele fișierului:
+Starlette ar pune altfel numele real, redivulgând o parte din calea reținută
+deliberat. O cale din afara directorului răspunde **500, nu 404** — un 404 s-ar
+citi ca „nu e nicio poză aici" și ar ascunde singurul simptom al unei valori de
+traversare stocate.
+
+Pe frontend, imaginea nu se poate da direct lui `<Image>`: componenta nu
+trimite headere de autentificare, deci rezultatul ar fi un 401 și o casetă
+goală fără eroare nicăieri. Se ia cu `fetch` plus header și se convertește în
+data URI prin `FileReader.readAsDataURL`. **Nu** `URL.createObjectURL`: React
+Native nu implementează blob URL-uri, deci varianta aceea merge pe web și
+produce o imagine ruptă pe telefon — adică eșuează abia după instalarea
+APK-ului.
+
+### 2. Decizie inversată: `snapshot_expires_at` se publică
+
+Un test existent afirma explicit că termenul **nu** se expune, pe motivul că
+clientul nu are nicio decizie de luat cu el. D5 a desființat motivul: fotografia
+unei persoane identificate e păstrată, iar perioada de retenție e singurul
+lucru care face asta proporțional. Perioada de stocare face parte din informarea
+persoanei vizate, deci o aplicație care nu o poate afișa nu poate transmite
+informarea.
+
+Nu se derivă în client din `status`, fiindcă valoarea stocată e promisiunea
+făcută **la captură** — un client care ar aplica tabelul de politică actual ar
+scrie 7 zile pentru o fotografie luată sub o promisiune de 24 de ore.
+
+Perechea `(has_snapshot, snapshot_expires_at)` descrie **trei** stări: fără
+fotografie; fotografie pe ceas scurt; fotografie fără expirare automată. A treia
+citită ca „fără fotografie" ar ascunde exact imaginile care sunt singura dovadă
+a cine a fost acolo. Testul vechi a fost rescris ca să fixeze noua garanție, cu
+motivul inversării scris în el.
+
+### 3. Ecranul mințea despre politica foto
+
+`describePhotoPolicy` din `app/event/[id].tsx` descria încă **D2**: scria
+utilizatorului că fotografia unei persoane identificate e „aruncată chiar și
+când bucla o furnizează". Backendul încetase să facă promisiunea asta la D5.
+Ecranul afirma o garanție de confidențialitate pe care sistemul nu o mai oferea
+— cel mai rău fel de text de interfață greșit, fiindcă e exact genul de frază pe
+care o citește cineva care vrea să știe ce se păstrează despre el.
+
+Acum explicația se derivă din perechea de câmpuri, nu din `status`, deci nu
+poate devia de la ce aplică backendul. `formatRetentionDeadline` raportează
+separat cazul **depășit**: nimic nu rulează măturătorul periodic (C7), deci un
+termen trecut cu fotografia prezentă înseamnă că nu a rulat nimic. Randat ca
+„ștearsă", ar afirma o ștergere care nu a avut loc.
+
+### 4. Adresa hub-ului, alesă la rulare
+
+`EXPO_PUBLIC_API_URL` e inlinat de Expo **la build**. Pe laptop invizibil; într-un
+APK instalat înseamnă că adresa Pi-ului e încastrată în binar, iar un lease
+diferit de la router se repară doar prin rebuild și reinstalare. Pentru
+demonstrație, un punct unic de eșec pe un detaliu care nu depinde de nimeni.
+
+Valoarea stocată pe dispozitiv învinge acum implicitul de build. Cardul e
+editabil **înainte de autentificare**, pe ecranul de login: o adresă greșită
+face login-ul imposibil, deci un ecran de setări accesibil doar după
+autentificare ar fi inaccesibil exact când e nevoie.
+
+Trei detalii care sunt corectitudine:
+
+- **Adresa se încarcă înaintea token-ului** în efectul de pornire. Următorul
+  lucru pe care îl face efectul e `/api/auth/me`; citită după, prima cerere a
+  fiecărei porniri la rece ar pleca spre gazda greșită și sesiunea ar părea
+  expirată.
+- **Schimbarea adresei golește cache-ul și închide sesiunea.** Datele din
+  memorie aparțin hub-ului cu care se vorbea — pe un sistem multi-tenant,
+  jurnalul unui hub afișat sub adresa altuia e cea mai gravă confuzie posibilă.
+  Iar token-ul a fost semnat de serverul precedent: trimis altuia, divulgă o
+  credențială valabilă unei gazde care nu a emis-o.
+- **Valoarea normalizată se arată înapoi.** Portul 8000 și schema `http://` se
+  adaugă, slash-ul final se taie, iar rezultatul e afișat. Stocat în silență,
+  altceva decât ce s-a tastat e fix mecanismul prin care cineva depanează o
+  valoare pe care nu o poate vedea.
+
+### 5. Build-ul APK: trei lucruri, dintre care unul blocant complet
+
+`app.json` nu avea `android.package` și nici `ios.bundleIdentifier`, deci
+build-ul Android nu pornea deloc. Ales `com.edgeai.surveillance`.
+
+`expo-image-picker` era **instalat dar neînregistrat în `plugins`**. Pe web și
+în Expo Go merge, fiindcă permisiunile vin de la gazdă; într-un APK construit
+manifestul nu declară accesul la galerie și selectorul cade silențios.
+
+Cel mai important, și negăsit în inventarul inițial: **Android 9+ blochează
+HTTP necriptat în build-urile de release.** Fără `usesCleartextTraffic`, APK-ul
+nu poate ajunge deloc la `http://192.168.x.x:8000`, adică exact scenariul
+demonstrației. Instalat `expo-build-properties` pentru asta, plus
+`NSAllowsLocalNetworking` pe iOS, care are aceeași restricție prin App Transport
+Security. Ambele sunt **C4 făcută explicită**, nu rezolvată — de scris în
+lucrare ca limitare asumată.
+
+Adăugat și `allowBackup: false`: aplicația ține un JWT în Keystore, iar backup-ul
+automat în Google Drive al datelor aplicației e o cale de scurgere pentru o
+aplicație de supraveghere.
+
+Build fără cont EAS: `npx expo prebuild --platform android`, apoi
+`gradlew.bat assembleRelease`.
+
+### Ce NU s-a făcut, și de ce
+
+**Înrolarea feței din poză.** `UserCreate.embedding` primește vectorul direct
+de la client, în timp ce specificația cere ca aplicația să trimită imaginea și
+backendul să calculeze vectorul. Corectarea cere modelul (A5, încă neales), iar
+câmpul e deocamdată singura cale prin care testele de detecție pot înrola fețe,
+deci nu se poate scoate izolat. Înregistrat ca **C12**.
+
+Rectificare a unei afirmații din sesiunea asta: am descris câmpul drept o
+scurgere prin care „se poate injecta un vector copiat de la altcineva". Formularea
+era exagerată. Doar un ADMIN poate scrie, iar un ADMIN poate oricum înrola pe
+cine vrea — deci nu e escaladare de privilegii, e abatere de arhitectură, cu
+consecința practică reală că aplicația nu poate încă înrola o față dintr-o poză.
+
+**Teste de frontend.** Zero, față de 144 pe backend. `tsc` și `expo export`
+prind erori de tip și de graf de import, nu regresii de comportament: nimic nu
+ar prinde dacă garda de rol dispare iar din ecranul de persoane, defectul deja
+reparat o dată. Cere `jest-expo` plus `@testing-library/react-native`, adică o
+decizie de dependențe, nu o reparație.
+
+---
+
+## Sesiune 30 noiembrie 2026 (continuare) — decizia D6: cine vede ce
+
+Cerut de utilizatoare: un `APP_USER` trebuie să vadă poze cu **orice** persoană
+trece pe lângă o cameră, monitorizată sau nu. **146 de teste trec** (de la 144),
+`tsc` curat.
+
+### Problema nu era la poze, era la jurnal
+
+Regula din Faza 1 era: ADMIN vede tot hub-ul, `APP_USER` vede doar evenimentele
+care îl **numesc pe el**. Ruta de imagine refolosea verificarea evenimentului,
+deci poza urma automat regula jurnalului.
+
+Consecința pe care nimeni nu a intenționat-o: un eveniment `INTRUDER` **nu
+numește nimeni** — `user_id` e NULL, fiindcă un intrus e prin definiție
+neidentificat. Deci nu se potrivea cu niciun `APP_USER` și era invizibil pentru
+orice cont care nu era administrator.
+
+Adică aplicația nu putea răspunde la întrebarea pentru care există — „a fost
+cineva aici?" — exact în cazul care contează. Fotografia străinului, singurul
+lucru cu adevărat util pe care sistemul îl produce, era singura fotografie pe
+care aplicația nu o putea arăta.
+
+Nu era o reparație de poze. Era o regulă greșită.
+
+### Ce s-a schimbat
+
+Orice cont care se poate autentifica citește tot jurnalul hub-ului său, cu
+fotografii. Rolurile diferă prin ce pot **schimba**, nu prin ce pot citi.
+
+Regula se decide într-un singur loc, `journal_scope` în `log_router.py`,
+folosită de toate cele trei rute de citire. Întoarce `None` pentru orice rol,
+deci pare redundantă — dar **mecanismul** de restricție rămâne în `LogService`,
+nefolosit de HTTP și intact. O îngustare ulterioară e o modificare într-o
+funcție, nu în trei rute și o semnătură de serviciu.
+
+### Lucrul care a validat o decizie de proiectare anterioară
+
+Ruta de imagine **nu a fost editată deloc.** Politica fotografiilor s-a lărgit
+automat, fiindcă nu are regulă proprie — refolosește verificarea evenimentului.
+
+Asta e exact argumentul pentru care am refuzat, cu câteva ore înainte, să scriu
+o a doua regulă pentru imagini. O regulă separată, mai strictă, ar fi
+supraviețuit schimbării și ar fi continuat să ascundă în silență exact pozele pe
+care jurnalul le arăta deja. Două reguli deviază, și cea care deviază în liniște
+e mereu cea strictă.
+
+### Alternativa respinsă
+
+Varianta de mijloc: `APP_USER` vede alertele plus evenimentele proprii, dar nu
+trecerile normale ale celorlalți oameni cunoscuți. Ar fi răspuns la „a fost
+cineva străin la mine acasă?" fără să devină un registru al mișcărilor
+familiei, și ar fi fost mai ușor de apărat la capitolul de protecția datelor.
+
+Respinsă pentru că premisa sistemului e o **gospodărie**, nu o organizație:
+oamenii din casă se văd oricum între ei, iar un model de confidențialitate care
+îi separă ar fi strictețe pe hârtie și nu în fapt.
+
+### Costul, de apărat în lucrare
+
+Fiecare cont care se poate autentifica vede fața stocată a fiecărei persoane
+înrolate, de fiecare dată când trece pe lângă o cameră. Sunt date biometrice
+despre **terți**, nu doar despre străini. Promovarea cuiva la `APP_USER` devine
+o decizie despre acces la datele celorlalți locatari, nu despre comoditate.
+
+Ce limitează expunerea e **retenția**, nu accesul: fotografia unei persoane
+identificate are termen scurt (D5), deci jurnalul nu devine o arhivă permanentă
+a mișcărilor gospodăriei. D6 lărgește cine vede, D5 limitează cât timp există
+ceva de văzut — fără D5, D6 ar fi inacceptabilă. Înregistrat ca C13.
+
+### Ce NU s-a lărgit, și e fixat de teste
+
+**Izolarea între hub-uri.** `hub_id` vine din token la fiecare apel, iar scopul
+pe persoană era un parametru separat — două restricții independente. Un
+eveniment sau o fotografie a altui hub răspunde în continuare 404, pentru
+ambele roluri. Testat explicit pe rolul căruia i s-a lărgit scopul, fiindcă
+pericolul la eliminarea unei restricții e să elimini mai mult decât ai vrut.
+
+**Autentificarea.** O cerere fără token primește 401, cu test chiar lângă
+lărgirea regulii: „oricine se poate autentifica" e la o editare neglijentă de
+„oricine".
+
+### Patru teste inversate, nu șterse
+
+Fiecare are scris în docstring motivul inversării, ca să nu arate ca o
+slăbire de garanție făcută din comoditate:
+
+| Test | Era | E |
+|---|---|---|
+| `test_app_user_reads_someone_elses_event` | 404 | 200 |
+| `test_an_app_user_reads_an_intruder_photo` | 404 | 200 |
+| `test_an_app_user_reads_another_enrolled_persons_photo` | 404 | 200 |
+| `test_app_user_sees_the_whole_hub_but_changes_nothing` | `total == 1` | `total == 2`, plus refuz 403 la ștergere în masă |
+
+Ultimul a primit și jumătatea de scriere. Citirea singură nu mai spune nimic
+despre rol, deci testul afirmă acum ambele: `APP_USER` citește tot **și** e
+refuzat la ștergerea în masă — cea mai distructivă operație din sistem.
+
+Al treilea e testul pe care capitolul de protecția datelor trebuie să îl apere.
+Dacă politica se îngustează vreodată, acela trebuie să cadă primul.

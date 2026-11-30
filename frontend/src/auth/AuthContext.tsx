@@ -12,6 +12,7 @@
  * deliberately revoked.
  */
 
+import { useQueryClient } from '@tanstack/react-query';
 import React, {
   createContext,
   useCallback,
@@ -23,6 +24,7 @@ import React, {
 } from 'react';
 
 import { ApiError, auth as authApi, configureApi } from '../api/client';
+import { loadServerAddress } from '../api/serverAddress';
 import type { CurrentUser, UserRole } from '../api/types';
 import { clearToken, loadToken, saveToken } from './storage';
 
@@ -41,6 +43,7 @@ const AuthContext = createContext<AuthState | null>(null);
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [initialising, setInitialising] = useState(true);
   const [user, setUser] = useState<CurrentUser | null>(null);
+  const queryClient = useQueryClient();
   // Held in a ref as well as state: the API client reads the token
   // synchronously on every request, and state updates are not immediate.
   const tokenRef = useRef<string | null>(null);
@@ -49,7 +52,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     tokenRef.current = null;
     setUser(null);
     await clearToken();
-  }, []);
+    // Emptied, not merely marked stale. Cached people, events and cameras
+    // were read with the previous token and belong to that account: on a
+    // shared laptop browser the next person to sign in would be shown them
+    // for as long as it took each query to refetch. This path is also where
+    // a revoked token lands, via `onUnauthorized`.
+    queryClient.clear();
+  }, [queryClient]);
 
   // Configured once, before any request can be issued.
   useMemo(() => {
@@ -65,6 +74,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     let cancelled = false;
 
     (async () => {
+      // BEFORE the token, deliberately. The very next thing this effect does
+      // is call `/api/auth/me`, and on an installed build the address that
+      // request must go to is the stored one, not the one compiled into the
+      // bundle. Read afterwards, the first request of every cold start would
+      // go to the wrong host and the session would look expired.
+      const storedAddress = await loadServerAddress();
+      if (storedAddress) {
+        configureApi({ baseUrl: storedAddress });
+      }
+
       const stored = await loadToken();
       if (stored) {
         tokenRef.current = stored;

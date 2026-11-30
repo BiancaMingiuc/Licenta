@@ -8,16 +8,27 @@
     "userInterfaceStyle": "automatic",
     "scheme": "surveillance",
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "bundleIdentifier": "com.edgeai.surveillance",
+      "infoPlist": {
+        "NSAppTransportSecurity": {
+          "NSAllowsLocalNetworking": true
+        },
+        "NSLocalNetworkUsageDescription": "The app talks to your surveillance hub on the local network.",
+        "NSPhotoLibraryUsageDescription": "Choose a photograph to enrol a person's face. The image is sent to your hub, which keeps only the resulting vector.",
+        "NSCameraUsageDescription": "Take a photograph to enrol a person's face. The image is sent to your hub, which keeps only the resulting vector."
+      }
     },
     "android": {
+      "package": "com.edgeai.surveillance",
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
         "foregroundImage": "./assets/android-icon-foreground.png",
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
-      "predictiveBackGestureEnabled": false
+      "predictiveBackGestureEnabled": false,
+      "allowBackup": false
     },
     "web": {
       "bundler": "metro",
@@ -26,7 +37,22 @@
     },
     "plugins": [
       "expo-router",
-      "expo-secure-store"
+      "expo-secure-store",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Choose a photograph to enrol a person's face. The image is sent to your hub, which keeps only the resulting vector.",
+          "cameraPermission": "Take a photograph to enrol a person's face. The image is sent to your hub, which keeps only the resulting vector."
+        }
+      ],
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "usesCleartextTraffic": true
+          }
+        }
+      ]
     ]
   }
 }

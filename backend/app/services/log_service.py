@@ -86,10 +86,11 @@ class LogService:
     ) -> dict[str, Any]:
         """One page of journal entries plus the pagination metadata.
 
-        ``restrict_to_user_id`` is the mechanism by which an APP_USER sees
-        only their own events. The parameter is a primitive rather than an
-        authentication object, so the service stays callable from the Edge AI
-        loop on the Raspberry Pi, which speaks no HTTP and has no session.
+        ``restrict_to_user_id`` narrows the page to one person's events. It is
+        a primitive rather than an authentication object, so the service stays
+        callable from the Edge AI loop on the Raspberry Pi, which speaks no
+        HTTP and has no session. Since decision D6 no HTTP route passes it;
+        see ``journal_scope`` in the router for why it is kept.
 
         The filters are validated and then applied in SQL. ``total`` therefore
         counts the FILTERED set, not the whole journal -- without that the UI
@@ -145,10 +146,16 @@ class LogService:
         screen would only work when reached from the list, and reloading the
         page -- or opening a shared link -- would show nothing.
 
-        An entry outside the caller's hub, or belonging to another person when
-        the caller is an APP_USER, answers 404 rather than 403. A 403 would
-        confirm that the id exists, which is itself information: an APP_USER
-        could enumerate ids and learn how many events the hub recorded.
+        An entry outside the caller's hub answers 404 rather than 403. A 403
+        would confirm that the id exists, which is itself information about
+        another tenant's system: a caller could enumerate ids and learn how
+        many events someone else's hub recorded.
+
+        ``restrict_to_user_id`` narrows the result to one person's events. No
+        HTTP route passes it since decision D6 -- every signed-in account
+        reads its whole hub -- but the parameter stays because it is the
+        mechanism a narrower policy would use, and because the Edge AI loop
+        may want one person's history without a second query.
         """
         entry = self.repo.get_by_id(doc_id)
         if not entry or entry["hub_id"] != hub_id:

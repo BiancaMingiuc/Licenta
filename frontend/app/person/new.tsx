@@ -27,20 +27,19 @@ import {
   type PersonFormValues,
 } from '../../src/people/PersonForm';
 import { roleNeedsCredentials } from '../../src/people/roles';
-import { createPerson } from '../../src/people/usePeople';
+import { useCreatePerson } from '../../src/people/usePeople';
 import type { AppTheme } from '../../src/theme/theme';
 
 export default function NewPersonScreen() {
   const theme = useTheme<AppTheme>();
   const router = useRouter();
   const cameras = useCameras();
+  const creation = useCreatePerson();
 
   const [values, setValues] = useState<PersonFormValues>(emptyPersonFormValues());
-  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const submit = async () => {
-    setSubmitting(true);
     setError(null);
 
     const email = values.email.trim();
@@ -60,13 +59,14 @@ export default function NewPersonScreen() {
     }
 
     try {
-      const created = await createPerson(payload);
+      // The people list is invalidated by the mutation, so the list screen
+      // behind this one is already correct when the user navigates back.
+      const created = await creation.mutateAsync(payload);
       router.replace(`/person/${created.id}`);
     } catch (caught) {
       setError(
         caught instanceof ApiError ? caught.message : 'The person could not be enrolled.',
       );
-      setSubmitting(false);
     }
   };
 
@@ -100,7 +100,7 @@ export default function NewPersonScreen() {
           cameras={cameras.cameras}
           camerasLoading={cameras.loading}
           camerasError={cameras.error}
-          submitting={submitting}
+          submitting={creation.isPending}
           error={error}
           submitLabel="Enrol person"
           onSubmit={() => void submit()}

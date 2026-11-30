@@ -17,7 +17,13 @@ from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.dependencies.auth import require_admin
 from app.schemas.auth_schema import CurrentUser
-from app.schemas.log_schema import UNKNOWN_PERSON_NAME, LogCreate, SimulatedDetection
+from app.schemas.log_schema import (
+    UNKNOWN_PERSON_NAME,
+    LogCreate,
+    LogEntity,
+    SimulatedDetection,
+    SimulatedDetectionResult,
+)
 from app.services.log_service import LogService
 from app.services.user_service import UserService
 
@@ -28,13 +34,14 @@ user_service = UserService()
 
 @router.post(
     "/detection",
+    response_model=SimulatedDetectionResult,
     status_code=status.HTTP_201_CREATED,
     summary="Generate a simulated event (ADMIN, development only)",
 )
 def simulate_detection(
     detection: SimulatedDetection,
     current_user: CurrentUser = Depends(require_admin),
-):
+) -> SimulatedDetectionResult:
     if detection.expected:
         if detection.user_id is None:
             raise HTTPException(
@@ -60,4 +67,10 @@ def simulate_detection(
         )
 
     event = log_service.create_log(log, hub_id=current_user.hub_id)
-    return {"simulated": True, "reason": event["status"], "event": event}
+    # Converted through `from_row`, like the journal routes: that conversion is
+    # what drops `snapshot_path` and derives `has_snapshot` from it.
+    return SimulatedDetectionResult(
+        simulated=True,
+        reason=event["status"],
+        event=LogEntity.from_row(event),
+    )

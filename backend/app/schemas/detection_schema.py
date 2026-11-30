@@ -24,6 +24,8 @@ break-in attempts, and the user would learn to ignore them -- exactly the
 behaviour that makes an alerting system useless.
 """
 
+import os
+from datetime import datetime, timedelta
 from typing import Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
@@ -76,10 +78,85 @@ OUTCOME_BY_REASON: Dict[str, DetectionOutcome] = {
     "DEGRADED": "FAULT",
 }
 
-# Reasons for which the snapshot may be retained (decision D2): UNIDENTIFIED
-# persons only. For a known person the identity is already in the journal, so
-# an extra image would be biometric data without a purpose.
-REASONS_KEEPING_SNAPSHOT: frozenset[str] = frozenset({"INTRUDER", "EMPTY_WHITELIST"})
+# ---------------------------------------------------------------------------
+# Snapshot retention (decision D2, amended by D5)
+# ---------------------------------------------------------------------------
+# D2 discarded the photo of any IDENTIFIED person: the identity was already in
+# the journal, so an extra image looked like biometric data without a purpose.
+#
+# D5 revises that, because one purpose does exist. The system has no liveness
+# check (limitation C1), so a photograph of an enrolled person held up to the
+# camera produces a KNOWN row -- the attack on this system is alert
+# SUPPRESSION, not entry. Without an image there is no way to tell that row
+# apart from the real person walking past, which makes the one attack the
+# design admits to also the one attack it cannot evidence.
+#
+# So the photo of an identified person is now kept, but on a SHORT clock and
+# for verification only, while an unidentified person's photo is kept until an
+# administrator removes it. The retention period is the whole safeguard: a
+# permanent archive of the household's faces would be a far larger liability
+# than the attack it defends against.
+#
+# Hours per reason. A reason ABSENT from this mapping is never stored at all
+# (the three faults: no person is involved, so there is nothing to photograph).
+# A value of ``None`` means "no automatic expiry" -- kept until a manual purge.
+
+# Retention for an identified person. Deliberately an environment variable:
+# the choice between 24 hours and 7 days is still open (open point A4), and
+# this way changing it is a deployment setting rather than a code edit, which
+# also means the thesis can report measurements under both.
+#
+# The default is the SHORTER option, because while the decision is open the
+# conservative direction is the one that stores less biometric data.
+KNOWN_SNAPSHOT_RETENTION_HOURS: int = int(
+    os.environ.get("SNAPSHOT_RETENTION_HOURS_IDENTIFIED", "24")
+)
+
+SNAPSHOT_RETENTION_HOURS: Dict[str, Optional[int]] = {
+    # Identified, in an expected zone. Short clock: the only purpose is being
+    # able to check that it really was the person and not a photo of them.
+    "KNOWN": KNOWN_SNAPSHOT_RETENTION_HOURS,
+    # Identified, but somewhere they are not expected. Same short clock: the
+    # subject is a known person, so the same retention promise applies to
+    # them. It is an ALERT, so it is far more likely to actually be looked at
+    # inside the window.
+    "UNEXPECTED_ZONE": KNOWN_SNAPSHOT_RETENTION_HOURS,
+    # Unidentified person: the image is the ONLY record of who was there, so
+    # it has no automatic expiry. An administrator decides when it goes.
+    "INTRUDER": None,
+    "EMPTY_WHITELIST": None,
+}
+
+# Kept as a derived set rather than a second literal, so the two can never
+# disagree about which reasons may hold a photo.
+REASONS_KEEPING_SNAPSHOT: frozenset[str] = frozenset(SNAPSHOT_RETENTION_HOURS)
+
+
+def may_store_snapshot(reason: str) -> bool:
+    """Whether a photo may be retained at all for this reason."""
+    return reason in SNAPSHOT_RETENTION_HOURS
+
+
+def snapshot_expires_at(reason: str, captured_at: datetime) -> Optional[str]:
+    """When this reason's photo must be deleted, as an ISO-8601 UTC instant.
+
+    ``None`` means no automatic expiry, not "expired" -- the two are different
+    answers and the caller must not confuse them, which is why
+    :func:`may_store_snapshot` is a separate question.
+
+    The instant is computed at CAPTURE time and stored on the row, instead of
+    being recomputed from the timestamp whenever the sweeper runs. That is a
+    data-protection requirement rather than an optimization: the storage
+    period is part of what the data subject is told at collection, so a photo
+    captured under a 24-hour promise must still be deleted after 24 hours even
+    if the policy is later relaxed to 7 days. Recomputing at sweep time would
+    silently extend a promise that had already been made.
+    """
+    hours = SNAPSHOT_RETENTION_HOURS.get(reason)
+    if hours is None:
+        return None
+    expiry = captured_at + timedelta(hours=hours)
+    return expiry.isoformat().replace("+00:00", "Z")
 
 # ---------------------------------------------------------------------------
 # Journal coherence invariant
@@ -137,9 +214,11 @@ class DetectionRequest(BaseModel):
     not pinned in the schema because it depends on the model in use;
     compatibility is checked per candidate at comparison time.
 
-    ``snapshot_path`` is the path of the photo captured by the local loop. Per
-    decision D2 it is retained ONLY for unidentified persons; in every other
-    case it is discarded even when supplied.
+    ``snapshot_path`` is the path of the photo captured by the local loop.
+    Whether it is retained is decided by ``SNAPSHOT_RETENTION_HOURS`` (D2 as
+    amended by D5), not by the caller: an identified person's photo is kept on
+    a short clock, an unidentified person's until an administrator removes it,
+    and a fault's is discarded even when supplied.
     """
 
     camera_id: str = Field(min_length=1, max_length=40)

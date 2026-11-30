@@ -2,9 +2,9 @@
  * Profile: who is signed in, and how to sign out.
  *
  * The role is shown explicitly because it determines what the rest of the app
- * will allow. An APP_USER seeing only their own events is correct behaviour,
- * not a bug, and stating the role is what makes that visible rather than
- * confusing.
+ * will allow. Since decision D6 the roles differ in what they can CHANGE, not
+ * in what they can read, and stating the role is what makes that visible
+ * rather than confusing.
  */
 
 import { MaterialCommunityIcons } from '@expo/vector-icons';
@@ -13,7 +13,7 @@ import React, { useState } from 'react';
 import { ScrollView, StyleSheet, View } from 'react-native';
 import { Button, Card, Chip, Divider, List, Text, useTheme } from 'react-native-paper';
 
-import { getApiBaseUrl } from '../../src/api/client';
+import { ServerAddressCard } from '../../src/api/ServerAddressCard';
 import type { UserRole } from '../../src/api/types';
 import { useAuth } from '../../src/auth/AuthContext';
 import type { AppTheme } from '../../src/theme/theme';
@@ -28,7 +28,8 @@ const ROLE_TEXT: Record<UserRole, { label: string; description: string; icon: st
   APP_USER: {
     label: 'Application user',
     description:
-      'Can sign in and review their own events. Cannot manage people or cameras.',
+      'Can sign in and review every event of this hub, photographs included. ' +
+      'Cannot enrol people, manage cameras, or delete anything.',
     icon: 'account-check',
   },
   MONITORED: {
@@ -108,13 +109,15 @@ export default function ProfileScreen() {
             description={user.hub_id}
             left={(props) => <List.Icon {...props} icon="router-wireless" />}
           />
-          <List.Item
-            title="Backend address"
-            description={getApiBaseUrl() || 'Not configured'}
-            left={(props) => <List.Icon {...props} icon="server-network" />}
-          />
         </List.Section>
       </Card>
+
+      {/*
+        Editable rather than displayed. The build-time address is compiled
+        into the bundle, so on an installed app a changed IP on the hub would
+        otherwise require rebuilding and reinstalling.
+      */}
+      <ServerAddressCard />
 
       <Button
         mode="outlined"

@@ -33,17 +33,19 @@ continuously.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from app.repositories.camera_repo import CameraRepository
 from app.repositories.log_repo import LogRepository
 from app.schemas.detection_schema import (
     OUTCOME_BY_REASON,
-    REASONS_KEEPING_SNAPSHOT,
     REASONS_WITH_UNIDENTIFIED_PERSON,
     DetectionReason,
     DetectionRequest,
     DetectionResult,
+    may_store_snapshot,
+    snapshot_expires_at,
 )
 from app.services.matching import find_best_match, get_match_threshold
 from app.services.whitelist_cache import whitelist_cache
@@ -153,9 +155,23 @@ class DetectionService:
         outcome = OUTCOME_BY_REASON[reason]
 
         is_unidentified = user is None and reason in REASONS_WITH_UNIDENTIFIED_PERSON
-        snapshot_path = (
-            request.snapshot_path
-            if (reason in REASONS_KEEPING_SNAPSHOT and user is None)
+
+        # Decision D2, as amended by D5, is enforced here and nowhere else.
+        #
+        # The condition changed with D5: a photo is now kept for an identified
+        # person too, on a short clock, because the system has no liveness
+        # check and that photo is the only way to tell the real person from a
+        # photograph of them held up to the camera. What has NOT changed is
+        # that the three fault reasons store nothing -- no person is involved,
+        # so there is nothing to photograph.
+        keep_snapshot = request.snapshot_path is not None and may_store_snapshot(reason)
+        snapshot_path = request.snapshot_path if keep_snapshot else None
+        # The deadline is computed from the same instant the row is written,
+        # and stored with it, so the retention promise travels with the data
+        # rather than being re-derived from whatever the policy says later.
+        snapshot_deadline = (
+            snapshot_expires_at(reason, datetime.now(timezone.utc))
+            if keep_snapshot
             else None
         )
 
@@ -171,6 +187,7 @@ class DetectionService:
             user_name=user_name,
             status=reason,
             snapshot_path=snapshot_path,
+            snapshot_expires_at=snapshot_deadline,
         )
         return DetectionResult(
             outcome=outcome,
@@ -192,6 +209,7 @@ class DetectionService:
         user_name: Optional[str],
         status: str,
         snapshot_path: Optional[str],
+        snapshot_expires_at: Optional[str] = None,
     ) -> Optional[str]:
         """Write the event; return ``None`` if the write failed.
 
@@ -209,6 +227,7 @@ class DetectionService:
                     "user_name": user_name,
                     "status": status,
                     "snapshot_path": snapshot_path,
+                    "snapshot_expires_at": snapshot_expires_at,
                 }
             )
             return event["id"]

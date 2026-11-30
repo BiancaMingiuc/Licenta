@@ -48,10 +48,24 @@ class LogEntity(BaseModel):
     """An event as returned by the API.
 
     ``snapshot_path`` is deliberately absent. The photo path has no place in a
-    listing an ``APP_USER`` can read: intruder images are biometric data and
-    are served separately, on a dedicated route restricted to ``ADMIN``. The
-    client only needs to know WHETHER an image exists, so it can show an
-    indicator.
+    listing, so the image is served separately by
+    ``GET /api/logs/{id}/snapshot`` and the client is told only WHETHER one
+    exists.
+
+    Who may read that image is not a separate rule: the snapshot route reuses
+    the access check of this entity. Under decision D6 that means every
+    signed-in account of a hub can read every photo of that hub, including the
+    faces of enrolled people. The alternative -- a second, narrower rule for
+    images -- was rejected because two rules drift, and the one that drifts
+    silently is always the stricter one.
+
+    ``snapshot_expires_at`` is exposed even though the path is not. It
+    discloses nothing about the hub's disk and it is the one fact a monitored
+    person actually needs: how long their image is kept. Deriving it in the
+    client from the status would duplicate the policy table and let the two
+    disagree -- and the stored value is deliberately the promise made at
+    CAPTURE time, which a client-side derivation could not reproduce after the
+    policy changed.
     """
 
     id: str
@@ -62,6 +76,11 @@ class LogEntity(BaseModel):
     status: str
     timestamp: Optional[datetime] = None
     has_snapshot: bool = False
+    # Null for two DIFFERENT reasons the client must tell apart: there is no
+    # photo at all, or the photo has no automatic expiry (an unidentified
+    # person's image is kept until an administrator removes it). Pair it with
+    # `has_snapshot` to know which.
+    snapshot_expires_at: Optional[datetime] = None
 
     @classmethod
     def from_row(cls, row: dict[str, Any]) -> "LogEntity":
@@ -74,6 +93,7 @@ class LogEntity(BaseModel):
             status=row["status"],
             timestamp=row.get("timestamp"),
             has_snapshot=bool(row.get("snapshot_path")),
+            snapshot_expires_at=row.get("snapshot_expires_at"),
         )
 
 
@@ -112,3 +132,53 @@ class SimulatedDetection(BaseModel):
     camera_id: str = "cam_entrance"
     expected: bool = False
     user_id: Optional[str] = None
+
+
+class SimulatedDetectionResult(BaseModel):
+    """Output of the simulation endpoint.
+
+    This model exists for one reason: without it the route returned the raw
+    repository row, ``snapshot_path`` included. Today that is harmless --
+    ``LogCreate`` has no such field, so the value is always NULL -- but from
+    phase 3, when the camera loop starts saving real photographs, this route
+    would begin disclosing a path on the hub's disk while ``/api/logs/``
+    deliberately does not. A route whose safety depends on a column staying
+    empty is a route waiting to leak.
+
+    ``event`` is therefore a ``LogEntity``, the same filtered shape the
+    journal returns, so the simulation cannot expose more than the journal
+    itself.
+    """
+
+    simulated: bool = True
+    reason: str
+    event: LogEntity
+
+
+class PurgeFilters(BaseModel):
+    """Which filters a bulk deletion was actually applied with.
+
+    Echoed back rather than assumed by the client, so the response is a
+    self-contained record of what was destroyed. On an irreversible operation
+    that is the difference between an auditable action and a number with no
+    context.
+    """
+
+    camera_id: Optional[str] = None
+    status: Optional[str] = None
+    before: Optional[str] = None
+
+
+class PurgeResult(BaseModel):
+    """Outcome of a bulk deletion.
+
+    ``with_snapshot`` counts how many deleted entries referenced a photo file
+    that is still on disk. Reported because deleting the row does NOT delete
+    the image: without this number an administrator applying a retention
+    policy would believe the photographs went with the records, which on
+    biometric data is exactly the belief that must not be wrong.
+    """
+
+    deleted: int
+    with_snapshot: int
+    filters: PurgeFilters

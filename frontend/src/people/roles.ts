@@ -54,7 +54,7 @@ export const ROLES: Record<UserRole, RolePresentation> = {
     summary: 'Signs in, and is recognised by the cameras.',
     capabilities: [
       'Signs in to the application',
-      'Sees only their own events',
+      'Sees every event in the journal, photos included',
       'Recognised in their allowed zones',
       'Cannot administer people or cameras',
     ],

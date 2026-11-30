@@ -165,7 +165,21 @@ class DetectionDecisionTests(AuthenticatedApiTestCase):
 
 
 class SnapshotPolicyTests(AuthenticatedApiTestCase):
-    """Decision D2: the photo is retained ONLY for unidentified persons."""
+    """Decision D2, as amended by D5: who gets photographed and for how long.
+
+    D2 originally discarded the photo of any IDENTIFIED person. D5 revised
+    that, because the system has no liveness check (limitation C1): a
+    photograph of an enrolled person held up to the camera produces a ``KNOWN``
+    row, and without an image that row is indistinguishable from the real
+    person walking past. So an identified person's photo is now kept, but on a
+    short clock, while an unidentified person's is kept until an administrator
+    removes it.
+
+    These tests therefore check a PAIR of facts for each reason -- whether the
+    photo is stored, AND whether a deadline came with it. Storing the photo
+    without a deadline would be the dangerous half-change: all of the
+    liability, none of the safeguard.
+    """
 
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
@@ -187,25 +201,71 @@ class SnapshotPolicyTests(AuthenticatedApiTestCase):
             hub_id=self.admin["hub_id"],
         )
 
+    def _row_of(self, log_id: str):
+        return self.service.log_repo.get_by_id(log_id)
+
     def _snapshot_of(self, log_id: str):
-        return self.service.log_repo.get_by_id(log_id)["snapshot_path"]
+        return self._row_of(log_id)["snapshot_path"]
 
     async def test_snapshot_kept_for_an_unidentified_person(self):
         result = self.evaluate(FACE_B)
         self.assertEqual(result.reason, "INTRUDER")
         self.assertIsNotNone(self._snapshot_of(result.log_id))
 
-    async def test_snapshot_discarded_for_an_expected_person(self):
+    async def test_an_unidentified_persons_photo_has_no_deadline(self):
+        """The image is the only record of who was there, so no clock runs.
+
+        If this ever acquired a deadline, the hub would start deleting the
+        evidence of exactly the events it exists to report.
+        """
+        result = self.evaluate(FACE_B)
+        self.assertEqual(result.reason, "INTRUDER")
+        self.assertIsNone(self._row_of(result.log_id)["snapshot_expires_at"])
+
+    async def test_an_expected_persons_photo_is_kept_with_a_deadline(self):
+        """D5's change: KNOWN went from 'discard' to 'keep, briefly'.
+
+        The deadline is asserted as present rather than for an exact value,
+        because the period is an environment setting (open point A4: 24 hours
+        or 7 days). What must hold under either choice is that a deadline
+        exists at all.
+        """
         result = self.evaluate(FACE_A)
         self.assertEqual(result.reason, "KNOWN")
-        self.assertIsNone(self._snapshot_of(result.log_id))
+        row = self._row_of(result.log_id)
+        self.assertIsNotNone(row["snapshot_path"])
+        self.assertIsNotNone(
+            row["snapshot_expires_at"],
+            "an identified person's photo without a deadline is stored forever",
+        )
 
-    async def test_snapshot_discarded_once_the_person_is_identified(self):
-        """Known person in an unexpected zone: the identity is in the journal already."""
+    async def test_an_identified_person_in_a_wrong_zone_is_treated_the_same(self):
+        """The subject is a known person, so the same retention applies.
+
+        It is an ALERT rather than a silent event, which makes it far more
+        likely to actually be looked at inside the window -- but the person's
+        retention promise does not change because the zone did.
+        """
         await self.create_camera("cam_restricted", name="Restricted")
         result = self.evaluate(FACE_A, camera_id="cam_restricted")
         self.assertEqual(result.reason, "UNEXPECTED_ZONE")
-        self.assertIsNone(self._snapshot_of(result.log_id))
+        row = self._row_of(result.log_id)
+        self.assertIsNotNone(row["snapshot_path"])
+        self.assertIsNotNone(row["snapshot_expires_at"])
+
+    async def test_a_fault_stores_no_photo(self):
+        """No person is involved, so there is nothing to photograph.
+
+        Unchanged by D5, and the part of D2 that must NOT drift: a disabled
+        camera pushing frames is a configuration problem, and storing face
+        images for it would collect biometric data for a maintenance event.
+        """
+        await self.create_camera("cam_off", name="Switched Off", enabled=False)
+        result = self.evaluate(FACE_A, camera_id="cam_off")
+        self.assertEqual(result.reason, "CAMERA_DISABLED")
+        row = self._row_of(result.log_id)
+        self.assertIsNone(row["snapshot_path"])
+        self.assertIsNone(row["snapshot_expires_at"])
 
     async def test_snapshot_path_is_never_exposed_by_the_logs_api(self):
         result = self.evaluate(FACE_B)

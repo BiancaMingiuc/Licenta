@@ -12,9 +12,9 @@
  */
 
 import { MaterialCommunityIcons } from '@expo/vector-icons';
-import { Tabs } from 'expo-router';
+import { Tabs, useRouter } from 'expo-router';
 import React from 'react';
-import { useTheme } from 'react-native-paper';
+import { IconButton, useTheme } from 'react-native-paper';
 
 import { SessionGate } from '../../src/auth/SessionGate';
 import { useAuth } from '../../src/auth/AuthContext';
@@ -22,6 +22,7 @@ import type { AppTheme } from '../../src/theme/theme';
 
 export default function TabsLayout() {
   const theme = useTheme<AppTheme>();
+  const router = useRouter();
   const { role } = useAuth();
   const isAdmin = role === 'ADMIN';
 
@@ -45,6 +46,22 @@ export default function TabsLayout() {
             tabBarIcon: ({ color, size }) => (
               <MaterialCommunityIcons name="clipboard-text-clock" color={color} size={size} />
             ),
+            // Retention lives behind the journal rather than in its own tab:
+            // it acts on exactly what this screen shows, and a destructive
+            // action deserves to be one deliberate tap away rather than
+            // permanently on the bar next to the screens used daily.
+            // Rendered only for an administrator, because `DELETE /api/logs/`
+            // requires ADMIN -- the route's own gate is in
+            // `app/cleanup/_layout.tsx`.
+            headerRight: isAdmin
+              ? () => (
+                  <IconButton
+                    icon="delete-sweep"
+                    accessibilityLabel="Delete old records"
+                    onPress={() => router.push('/cleanup')}
+                  />
+                )
+              : undefined,
           }}
         />
         <Tabs.Screen
@@ -59,6 +76,21 @@ export default function TabsLayout() {
             // removes the button: on the web the URL is still typeable, which
             // is why `app/person/_layout.tsx` and the screen itself apply the
             // role gate as well.
+            href: isAdmin ? undefined : null,
+          }}
+        />
+        <Tabs.Screen
+          name="cameras"
+          options={{
+            title: 'Cameras',
+            tabBarIcon: ({ color, size }) => (
+              <MaterialCommunityIcons name="video-outline" color={color} size={size} />
+            ),
+            // Reading cameras is allowed to any signed-in user -- the journal
+            // needs their names -- but this screen REGISTERS and deletes
+            // them, so it is administration. Same reasoning as the people
+            // tab: hiding the button is not the guard, the role gate inside
+            // the screen and in `app/camera/_layout.tsx` is.
             href: isAdmin ? undefined : null,
           }}
         />
